@@ -36,10 +36,12 @@
  *          ds_twr/responder/max values), and truncated-payload rejection.
  *   12-15. anchor_link_codec_encode_status() -- byte-exact frame against the
  *          STATUS fixture, and out_cap-too-small rejection.
- *   16-19. anchor_link_codec_encode_report_ds_twr() -- byte-exact frame for
- *          range_count=0 (the stub-report case) and range_count=1 with
- *          quality present, plus range_count-too-large and out_cap-too-small
- *          rejection.
+ *   16-20. anchor_link_codec_encode_report_ds_twr() -- byte-exact frame for
+ *          range_count=0 (the stub-report case), range_count=1 with quality
+ *          present, and range_count=1 with quality NOT present (UWB-369
+ *          regression: garbage fp_index_db/rx_power_db must not leak onto
+ *          the wire -- see the UWB-368 review nit comment on the fixture),
+ *          plus range_count-too-large and out_cap-too-small rejection.
  *   20-22. anchor_link_codec_encode_report_tdoa() -- byte-exact frame with
  *          and without the optional quality block, plus out_cap-too-small
  *          rejection.
@@ -102,6 +104,18 @@ static const uint8_t FIXTURE_REPORT_DS_TWR_ONE[32] = {
     0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x02, 0x01, 0x00, 0x14, 0x00, 0x01, 0x00, 0x07, 0x01,
     0x64, 0x00, 0xE1, 0x10, 0x00, 0x00, 0x00, 0x00, 0xA5, 0xC2, 0x00, 0x80, 0xA0, 0xC2,
     0x03, 0x01, 0xFB, 0xE0,
+};
+
+/* REPORT_DS_TWR: tag_addr=1 / exchange_seq=3 / one range entry
+ * (anchor_addr=200, range_mm=1500, quality NOT present, valid=True) --
+ * regression fixture for the UWB-368 review nit fixed in UWB-369: the
+ * encoder must write 0.0 for fp_index_db/rx_power_db when quality is not
+ * present, matching contracts/anchor-link/validate.py's canonical
+ * RangeEntry(fp_index_db=None, rx_power_db=None) encoding byte-for-byte. */
+static const uint8_t FIXTURE_REPORT_DS_TWR_NO_QUALITY[32] = {
+    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x02, 0x01, 0x00, 0x14, 0x00, 0x01, 0x00, 0x03, 0x01,
+    0xC8, 0x00, 0xDC, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x40, 0xA2,
 };
 
 /* REPORT_TDOA: tag_addr=1 / blink_count=0 / rx_ts=0 / no quality block
@@ -442,6 +456,46 @@ ZTEST(anchor_link_codec, test_encode_report_ds_twr_one_entry_byte_exact)
     zassert_equal(frame_len, sizeof(FIXTURE_REPORT_DS_TWR_ONE), "unexpected frame length");
     zassert_mem_equal(frame, FIXTURE_REPORT_DS_TWR_ONE, sizeof(FIXTURE_REPORT_DS_TWR_ONE),
                        "REPORT_DS_TWR (1 entry) frame is not byte-exact vs fixture");
+}
+
+ZTEST(anchor_link_codec, test_encode_report_ds_twr_no_quality_ignores_garbage_float_fields)
+{
+    /* Regression test for the UWB-368 review nit fixed in UWB-369: quality
+     * fields must be forced to 0.0 on the wire when quality_present is
+     * false, REGARDLESS of whatever the caller happened to leave in
+     * fp_index_db/rx_power_db (deliberately non-zero "garbage" here) --
+     * anything else diverges from contracts/anchor-link/validate.py's
+     * canonical encoding. */
+    anchor_link_range_entry_val_t entry = {
+        .anchor_addr = 200,
+        .range_mm = 1500,
+        .quality_present = false,
+        .fp_index_db = -999.25f,   /* garbage: must NOT reach the wire */
+        .rx_power_db = 777.5f,     /* garbage: must NOT reach the wire */
+        .nlos_present = false,
+        .nlos_suspect = true,      /* garbage: NLOS_PRESENT is also clear */
+        .valid = true,
+    };
+    uint8_t payload[ANCHOR_LINK_REPORT_DS_TWR_MAX_PAYLOAD_SIZE];
+    size_t payload_len;
+    int ret;
+
+    ret = anchor_link_codec_encode_report_ds_twr(payload, sizeof(payload), 1, 3, &entry, 1,
+                                                  &payload_len);
+    zassert_equal(ret, 0, "encode failed: %d", ret);
+    zassert_equal(payload_len, ANCHOR_LINK_REPORT_DS_TWR_PAYLOAD_SIZE(1), "unexpected payload length");
+
+    uint8_t frame[ANCHOR_LINK_MAX_FRAME_SIZE];
+    size_t frame_len;
+
+    ret = anchor_link_codec_encode_frame(frame, sizeof(frame), ANCHOR_LINK_MSG_REPORT_DS_TWR,
+                                          payload, (uint16_t)payload_len, &frame_len);
+    zassert_equal(ret, 0, "encode_frame failed: %d", ret);
+    zassert_equal(frame_len, sizeof(FIXTURE_REPORT_DS_TWR_NO_QUALITY), "unexpected frame length");
+    zassert_mem_equal(frame, FIXTURE_REPORT_DS_TWR_NO_QUALITY,
+                       sizeof(FIXTURE_REPORT_DS_TWR_NO_QUALITY),
+                       "REPORT_DS_TWR (no quality) frame is not byte-exact vs fixture -- "
+                       "garbage fp_index_db/rx_power_db leaked onto the wire");
 }
 
 ZTEST(anchor_link_codec, test_encode_report_ds_twr_rejects_too_many_ranges)

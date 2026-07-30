@@ -179,3 +179,126 @@ int uwb_parse_track_response(const uint8_t *buf, size_t len,
 
     return 0;
 }
+
+/* ---------------------------------------------------------------------------
+ * Anchor (responder) side -- UWB-369, ADR-048 SS3
+ * --------------------------------------------------------------------------- */
+
+int uwb_parse_track_poll(const uint8_t *buf, size_t len,
+                          uint16_t *tag_addr, uint16_t *round_seq)
+{
+    if (buf == NULL) {
+        return -EINVAL;
+    }
+
+    if (len != UWB_TRACK_POLL_FRAME_SIZE) {
+        return -EMSGSIZE;
+    }
+
+    const uwb_track_poll_frame_t *frame = (const uwb_track_poll_frame_t *)buf;
+
+    int ret = validate_track_hdr(&frame->hdr, (uint8_t)UWB_FRAME_TYPE_TRACK_POLL);
+    if (ret != 0) {
+        return ret;
+    }
+
+    if (tag_addr != NULL) {
+        *tag_addr = read_le16(frame->hdr.mac.src_addr);
+    }
+
+    if (round_seq != NULL) {
+        *round_seq = read_le16(frame->payload.round_seq);
+    }
+
+    return 0;
+}
+
+int uwb_build_track_response(uint8_t *buf, uint16_t tag_addr, uint16_t anchor_addr,
+                              uint8_t seq, uint16_t round_seq,
+                              uint64_t poll_rx_ts, uint64_t resp_tx_ts,
+                              uint8_t resp_slot_idx)
+{
+    if (buf == NULL) {
+        return -EINVAL;
+    }
+
+    uwb_track_resp_frame_t *frame = (uwb_track_resp_frame_t *)buf;
+
+    fill_mac_hdr(&frame->hdr.mac, tag_addr, anchor_addr, seq);
+    frame->hdr.frame_type = (uint8_t)UWB_FRAME_TYPE_TRACK_RESPONSE;
+
+    write_le16(frame->payload.round_seq, round_seq);
+    uwb_ts_write40(frame->payload.poll_rx_ts, poll_rx_ts);
+    uwb_ts_write40(frame->payload.resp_tx_ts, resp_tx_ts);
+    frame->payload.resp_slot_idx = resp_slot_idx;
+
+    return (int)UWB_TRACK_RESPONSE_FRAME_SIZE;
+}
+
+int uwb_parse_track_final(const uint8_t *buf, size_t len, uint16_t self_addr,
+                           uint16_t *tag_addr, uint16_t *round_seq,
+                           uint64_t *poll_tx_ts, uint64_t *final_tx_ts,
+                           uint64_t *resp_rx_ts, bool *self_found)
+{
+    if (buf == NULL || self_found == NULL) {
+        return -EINVAL;
+    }
+
+    *self_found = false;
+
+    if (len < UWB_TRACK_FINAL_FIXED_SIZE) {
+        return -EMSGSIZE;
+    }
+
+    const uwb_track_final_frame_t *frame = (const uwb_track_final_frame_t *)buf;
+
+    int ret = validate_track_hdr(&frame->hdr, (uint8_t)UWB_FRAME_TYPE_TRACK_FINAL);
+    if (ret != 0) {
+        return ret;
+    }
+
+    uint8_t response_count = frame->payload.response_count;
+
+    if (response_count > (uint8_t)UWB_TRACK_FINAL_MAX_RESPONSES) {
+        return -EMSGSIZE;
+    }
+
+    if (len != UWB_TRACK_FINAL_FRAME_SIZE(response_count)) {
+        return -EMSGSIZE;
+    }
+
+    if (tag_addr != NULL) {
+        *tag_addr = read_le16(frame->hdr.mac.src_addr);
+    }
+
+    if (round_seq != NULL) {
+        *round_seq = read_le16(frame->payload.round_seq);
+    }
+
+    if (poll_tx_ts != NULL) {
+        *poll_tx_ts = uwb_ts_read40(frame->payload.poll_tx_ts);
+    }
+
+    if (final_tx_ts != NULL) {
+        *final_tx_ts = uwb_ts_read40(frame->payload.final_tx_ts);
+    }
+
+    /* Scan the received response[] entries for the one matching this
+     * anchor's own short address (uwb_frames.h SS"DS-TWR tracking frames"
+     * "anchor / receiver side" usage note, step 5) -- absence is not an
+     * error, it means the tag did not hear this anchor's RESPONSE this
+     * round. */
+    for (uint8_t i = 0; i < response_count; i++) {
+        uint16_t entry_addr = read_le16(frame->payload.responses[i].anchor_addr);
+
+        if (entry_addr == self_addr) {
+            *self_found = true;
+            if (resp_rx_ts != NULL) {
+                *resp_rx_ts = uwb_ts_read40(frame->payload.responses[i].resp_rx_ts);
+            }
+            break;
+        }
+    }
+
+    return 0;
+}

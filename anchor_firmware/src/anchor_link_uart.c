@@ -151,7 +151,19 @@ int anchor_link_uart_recv_frame(uint8_t *payload_buf, size_t payload_cap,
         return 0;
     }
 
+    size_t frame_len = (size_t)ANCHOR_LINK_HDR_SIZE + decoded.payload_len + ANCHOR_LINK_CRC_SIZE;
+
     if (decoded.payload_len > payload_cap) {
+        /* The frame itself is valid -- envelope, declared length, and CRC16
+         * were already verified by anchor_link_codec_decode_frame() above --
+         * it is simply too large for this caller's buffer. It MUST still be
+         * consumed from rx_buf here: leaving it in place would make every
+         * subsequent call re-decode and re-reject the exact same frame
+         * forever, wedging the stream for a future smaller-buffer caller (no
+         * later, bigger frame could ever be reached). Drop it and let the
+         * caller pick up the next frame on its next call. */
+        memmove(rx_buf, &rx_buf[frame_len], rx_len - frame_len);
+        rx_len -= frame_len;
         irq_unlock(key);
         return -ENOSPC;
     }
@@ -162,8 +174,6 @@ int anchor_link_uart_recv_frame(uint8_t *payload_buf, size_t payload_cap,
     hdr_out->version_minor = decoded.version_minor;
     hdr_out->payload_len = decoded.payload_len;
     hdr_out->payload = payload_buf;
-
-    size_t frame_len = (size_t)ANCHOR_LINK_HDR_SIZE + decoded.payload_len + ANCHOR_LINK_CRC_SIZE;
 
     memmove(rx_buf, &rx_buf[frame_len], rx_len - frame_len);
     rx_len -= frame_len;

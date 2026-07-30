@@ -10,15 +10,21 @@
  * implemented elsewhere (twr_initiator.c).
  *
  * Tag == DS-TWR tracking *initiator* (ADR-048 SS2), the opposite role from the
- * calibration exchange's twr_responder.c -- so only the initiator-side half of
- * the family is implemented here:
+ * calibration exchange's twr_responder.c -- the initiator-side half of the
+ * family:
  *   - uwb_build_track_poll()      Tag builds + broadcasts TRACK_POLL.
  *   - uwb_parse_track_response()  Tag parses each anchor's unicast
  *                                  TRACK_RESPONSE.
  *   - uwb_build_track_final()     Tag builds + broadcasts the variable-length
  *                                  TRACK_FINAL closing the round.
- * Building TRACK_RESPONSE / parsing TRACK_POLL and TRACK_FINAL are the
- * anchor's responsibility -- out of scope here (anchor repo, ADR-048 SS3).
+ *
+ * The anchor (responder) side of the family -- building TRACK_RESPONSE and
+ * parsing TRACK_POLL/TRACK_FINAL -- is implemented here too (UWB-369,
+ * anchor_firmware's ds_twr_responder.c consumes these):
+ *   - uwb_parse_track_poll()      Anchor parses the broadcast TRACK_POLL.
+ *   - uwb_build_track_response()  Anchor builds its unicast TRACK_RESPONSE.
+ *   - uwb_parse_track_final()     Anchor parses the broadcast TRACK_FINAL and
+ *                                  locates its own (anchor_addr, T4) entry.
  *
  * All multi-byte fields are little-endian, per contracts/uwb/README.md
  * SS"Byte order and bit-numbering conventions". Nothing here touches the
@@ -34,6 +40,7 @@
 #ifndef UWB_TRACK_CODEC_H_
 #define UWB_TRACK_CODEC_H_
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -151,6 +158,105 @@ int uwb_build_track_final(uint8_t *buf, uint16_t tag_addr, uint8_t seq,
                            uint64_t final_tx_ts,
                            const uwb_track_final_entry_t *responses,
                            uint8_t response_count);
+
+/* ---------------------------------------------------------------------------
+ * Anchor (responder) side -- UWB-369, ADR-048 SS3
+ * --------------------------------------------------------------------------- */
+
+/**
+ * @brief Parse and validate a TRACK_POLL frame (UWB_FRAME_TYPE_TRACK_POLL).
+ *
+ * Anchor-side counterpart to uwb_build_track_poll(): a responding anchor
+ * calls this right after dw1000_rx() hears a POLL, to recover the polling
+ * tag's short address (the frame's src_addr) and this round's round_seq.
+ * TRACK_POLL is broadcast (dest_addr = UWB_ADDR_BROADCAST) -- there is no
+ * per-anchor destination to validate, unlike the calibration exchange's
+ * unicast POLL (uwb_parse_twr_poll()).
+ *
+ * @param buf              Received frame buffer.
+ * @param len              Number of valid bytes in @p buf.
+ * @param[out] tag_addr     Set to the frame's src_addr (the polling tag).
+ *                          May be NULL.
+ * @param[out] round_seq    Set to the payload's round_seq. May be NULL.
+ * @return  0 on success.
+ * @return  -EINVAL    @p buf is NULL.
+ * @return  -EMSGSIZE  @p len != UWB_TRACK_POLL_FRAME_SIZE.
+ * @return  -EPROTO    Frame Control or PAN ID mismatch, or frame_type is not
+ *                      UWB_FRAME_TYPE_TRACK_POLL.
+ */
+int uwb_parse_track_poll(const uint8_t *buf, size_t len,
+                          uint16_t *tag_addr, uint16_t *round_seq);
+
+/**
+ * @brief Build a TRACK_RESPONSE frame (UWB_FRAME_TYPE_TRACK_RESPONSE).
+ *
+ * Anchor-side counterpart to uwb_parse_track_response(): unicasts this
+ * anchor's response back to the polling tag, scheduled in this anchor's
+ * provisioned response sub-slot within the round (contracts/anchor-link
+ * CONFIG's slot_idx/slot_count/slot_duration_us, ADR-049).
+ *
+ * @param buf              Destination buffer; must be at least
+ *                          UWB_TRACK_RESPONSE_FRAME_SIZE bytes.
+ * @param tag_addr          Destination -- the polling tag's short address
+ *                          (frame dest_addr).
+ * @param anchor_addr        This anchor's own short address (frame src_addr).
+ * @param seq                MAC sequence number to embed.
+ * @param round_seq          Copied from the TRACK_POLL that opened this round.
+ * @param poll_rx_ts         T2 -- this anchor's own DW1000 RX timestamp of
+ *                          the POLL.
+ * @param resp_tx_ts         T3 -- this anchor's own scheduled DW1000 TX
+ *                          timestamp of this RESPONSE.
+ * @param resp_slot_idx      This anchor's response sub-slot index within the
+ *                          round, 0-based.
+ * @return  UWB_TRACK_RESPONSE_FRAME_SIZE (23) on success; negative errno if
+ *          @p buf is NULL.
+ */
+int uwb_build_track_response(uint8_t *buf, uint16_t tag_addr, uint16_t anchor_addr,
+                              uint8_t seq, uint16_t round_seq,
+                              uint64_t poll_rx_ts, uint64_t resp_tx_ts,
+                              uint8_t resp_slot_idx);
+
+/**
+ * @brief Parse a TRACK_FINAL frame and locate this anchor's own T4 entry.
+ *
+ * Anchor-side counterpart to uwb_build_track_final(): validates the frame's
+ * fixed portion and its variable-length response list against the
+ * response_count byte (uwb_frames.h SS"DS-TWR tracking frames" "anchor /
+ * receiver side" usage note), then scans responses[] for the entry whose
+ * anchor_addr matches @p self_addr.
+ *
+ * @param buf                Received frame buffer.
+ * @param len                Number of valid bytes in @p buf.
+ * @param self_addr           This anchor's own short address to search for
+ *                            in the response list.
+ * @param[out] tag_addr        Set to the frame's src_addr (the tag that closed
+ *                            this round). May be NULL.
+ * @param[out] round_seq       Set to the payload's round_seq. May be NULL.
+ * @param[out] poll_tx_ts      Set to T1 (poll_tx_ts). May be NULL.
+ * @param[out] final_tx_ts     Set to T5 (final_tx_ts). May be NULL.
+ * @param[out] resp_rx_ts      Set to this anchor's T4 (resp_rx_ts) iff a
+ *                            matching entry was found; left untouched
+ *                            otherwise -- always check @p *self_found before
+ *                            relying on this value. May be NULL.
+ * @param[out] self_found      Set to true iff an entry matching @p self_addr
+ *                            was found in the response list (i.e. this
+ *                            anchor's RESPONSE reached the tag and it can
+ *                            range this round); false otherwise (the frame is
+ *                            still well-formed -- this is not an error).
+ *                            Must NOT be NULL.
+ * @return  0 on success (frame well-formed; check @p *self_found separately).
+ * @return  -EINVAL    @p buf or @p self_found is NULL.
+ * @return  -EMSGSIZE  @p len is shorter than UWB_TRACK_FINAL_FIXED_SIZE, the
+ *                      declared response_count exceeds
+ *                      UWB_TRACK_FINAL_MAX_RESPONSES, or @p len does not
+ *                      equal UWB_TRACK_FINAL_FRAME_SIZE(response_count).
+ * @return  -EPROTO    Frame Control or PAN ID mismatch, or frame_type is not
+ *                      UWB_FRAME_TYPE_TRACK_FINAL.
+ */
+int uwb_parse_track_final(const uint8_t *buf, size_t len, uint16_t self_addr,
+                           uint16_t *tag_addr, uint16_t *round_seq,
+                           uint64_t *poll_tx_ts, uint64_t *final_tx_ts,
+                           uint64_t *resp_rx_ts, bool *self_found);
 
 #ifdef __cplusplus
 }
