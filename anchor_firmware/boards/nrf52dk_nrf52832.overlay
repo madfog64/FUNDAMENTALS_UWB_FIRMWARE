@@ -1,0 +1,81 @@
+/*
+ * DWM1001 module overlay for the anchor_firmware app's nrf52dk_nrf52832
+ * board target (UWB-368, ADR-049).
+ *
+ * Identical DW1000 SPI1 pin mapping to the tag app's
+ * boards/nrf52dk_nrf52832.overlay (repo root) -- both apps run on the same
+ * DWM1001 module (nRF52832 + DW1000), so the wiring is shared. See that
+ * file's header comment for the pin-mapping provenance and rationale; not
+ * duplicated verbatim here to avoid this comment drifting out of sync --
+ * only the WAKEUP/battery-ADC pieces the tag app also wires are omitted
+ * (this app does not sleep the DW1000 or report battery voltage; UWB-368
+ * scope is link bring-up only).
+ *
+ * Pin mapping (nRF52832 port 0):
+ *   SPI1 SCK   P0.16
+ *   SPI1 MOSI  P0.20
+ *   SPI1 MISO  P0.18
+ *   SPI1 CS    P0.17  (software-managed CS via cs-gpios, active-low)
+ *   DW1000 IRQ    P0.19  (active-high: DW1000 asserts high on event)
+ *   DW1000 RST    P0.24  (active-low open-drain: drive low to reset, then release)
+ *
+ * UART0 needs NO overlay change: the nrf52dk_nrf52832 board's own
+ * devicetree already wires uart0 to the onboard SEGGER debug-probe's
+ * USB-CDC-ACM VCOM bridge (the same /dev/ttyACM0 path the tag app's
+ * README.md "Viewing logs" section documents) -- see prj.conf and
+ * src/anchor_link_uart.c for why the anchor-link protocol is carried on
+ * this UART rather than a (nonexistent, on this SoC) native USB device
+ * stack.
+ *
+ * SPI driver choice: "nordic,nrf-spi" (non-DMA, interrupt-driven), NOT
+ * "nordic,nrf-spim" -- see the tag app's boards/nrf52dk_nrf52832.overlay
+ * for the PAN-58 rationale (same silicon, same errata).
+ *
+ * NCS version: v2.7.0 (Zephyr 3.6.x)
+ */
+
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+&pinctrl {
+	spi1_default: spi1_default {
+		group1 {
+			psels = <NRF_PSEL(SPIM_SCK,  0, 16)>,
+				<NRF_PSEL(SPIM_MOSI, 0, 20)>,
+				<NRF_PSEL(SPIM_MISO, 0, 18)>;
+		};
+	};
+
+	spi1_sleep: spi1_sleep {
+		group1 {
+			psels = <NRF_PSEL(SPIM_SCK,  0, 16)>,
+				<NRF_PSEL(SPIM_MOSI, 0, 20)>,
+				<NRF_PSEL(SPIM_MISO, 0, 18)>;
+			low-power-enable;
+		};
+	};
+};
+
+&spi1 {
+	compatible = "nordic,nrf-spi";
+	status = "okay";
+	pinctrl-0 = <&spi1_default>;
+	pinctrl-1 = <&spi1_sleep>;
+	pinctrl-names = "default", "sleep";
+	cs-gpios = <&gpio0 17 GPIO_ACTIVE_LOW>;
+
+	/*
+	 * DW1000 UWB transceiver -- SPI slave 0 (CS = gpio0.17).
+	 *
+	 * spi-max-frequency is the fast operating frequency (8 MHz). The
+	 * port layer (port_set_dw1000_slowrate) overrides this to 2 MHz
+	 * before calling dwt_initialise(), then restores it via
+	 * port_set_dw1000_fastrate() after initialisation.
+	 */
+	dw1000: dw1000@0 {
+		compatible = "decawave,dw1000";
+		reg = <0>;
+		spi-max-frequency = <8000000>;    /* 8 MHz fast rate */
+		int-gpios   = <&gpio0 19 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&gpio0 24 GPIO_ACTIVE_LOW>;
+	};
+};

@@ -1,0 +1,25 @@
+# anchor_firmware/Kconfig
+#
+# Kconfig root for the anchor application target (UWB-368, ADR-049).
+#
+# Zephyr's build system uses APPLICATION_SOURCE_DIR/Kconfig as the Kconfig
+# root when it exists. This app lives one level below the repo root (like
+# every samples/<x> app), so it needs its own Kconfig to source the shared
+# DW1000 driver config at the correct relative path -- same pattern as
+# samples/twr_responder/Kconfig.
+
+source "$(ZEPHYR_BASE)/Kconfig"
+source "$(APPLICATION_SOURCE_DIR)/../drivers/dw1000/Kconfig"
+
+config ANCHOR_LINK_HEARTBEAT_INTERVAL_MS
+	int "anchor-link STATUS/heartbeat emission interval (ms)"
+	default 1000
+	range 100 60000
+	help
+	  How often src/main.c emits an ANCHOR_LINK_MSG_STATUS frame
+	  (contracts/anchor-link's periodic heartbeat, ADR-049 Sec2) up the
+	  UART link to the Pi gateway, independent of whether a CONFIG frame
+	  has been received yet -- the Pi uses this to detect a
+	  stalled/crashed/misconfigured nRF without waiting for a range
+	  report to go missing (contracts/anchor-link/anchor_link.h's STATUS
+	  payload doc comment).

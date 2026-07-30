@@ -29,3 +29,36 @@
 #   5. Run 'west build' and 'west twister -p unit_testing -T tests/'.
 UWB_CONTRACTS_PHY_VERSION=0.6
 UWB_CONTRACTS_FRAMES_VERSION=0.7
+
+# ---------------------------------------------------------------------------
+# Pinned version of contracts/anchor-link/ consumed by the anchor_firmware/
+# app (UWB-368, ADR-049).
+#
+# The Pi<->nRF USB CDC-ACM transport (frame envelope, REPORT_DS_TWR,
+# REPORT_TDOA, CONFIG, STATUS) is defined in FUNDAMENTALS_SPORTS:
+# contracts/anchor-link/anchor_link.h.  This is a NEW cross-repo boundary
+# (ADR-049), separate from contracts/uwb/ above -- anchor-link frames the
+# Pi<->nRF USB line, contracts/uwb/ frames the over-the-air radio link.
+#
+# Source repo:  https://github.com/madfog64/FUNDAMENTALS_SPORTS
+# Directory:    contracts/anchor-link/
+# Protocol ver: ANCHOR_LINK_PROTOCOL_VERSION = "0.2"
+#
+# Files pinned here:
+#   anchor_firmware/src/anchor_link.h  <- contracts/anchor-link/anchor_link.h @ v0.2
+#
+# anchor_firmware/src/anchor_link_codec.c enforces this pin at compile time
+# via ANCHOR_LINK_STATIC_ASSERT guards on ANCHOR_LINK_PROTOCOL_VERSION_MAJOR/
+# MINOR, and anchor_link_codec_decode_frame() rejects any received frame
+# whose version_major differs from ANCHOR_LINK_PROTOCOL_VERSION_MAJOR at
+# runtime (contracts/anchor-link/README.md "Version mismatch detection").
+#
+# To upgrade:
+#   1. Copy the new anchor_link.h from the contracts repo into
+#      anchor_firmware/src/anchor_link.h.
+#   2. Update the version string above.
+#   3. Re-run contracts/anchor-link/validate.py against the new header and
+#      re-derive any golden-byte fixtures in tests/anchor_link_codec/.
+#   4. Run 'west build -b nrf52dk_nrf52832 anchor_firmware' and
+#      'west twister -p unit_testing -T tests/'.
+ANCHOR_LINK_CONTRACTS_VERSION=0.2
