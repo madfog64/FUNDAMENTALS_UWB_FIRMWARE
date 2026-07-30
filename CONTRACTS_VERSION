@@ -7,16 +7,16 @@
 #
 # Source repo:  https://github.com/madfog64/FUNDAMENTALS_SPORTS
 # Directory:    contracts/uwb/
-# Protocol ver: UWB_PROTOCOL_VERSION = "0.6"  (defined in uwb_frames.h)
+# Protocol ver: UWB_PROTOCOL_VERSION = "0.7"  (defined in uwb_frames.h)
 # PHY cfg ver:  UWB_PHY_CONFIG_VERSION = "0.6" (defined in phy_config.h)
 #
 # Files pinned here:
 #   drivers/dw1000/phy_config.h   <- contracts/uwb/phy_config.h @ v0.6
-#   drivers/dw1000/uwb_frames.h   <- contracts/uwb/uwb_frames.h @ UWB_PROTOCOL_VERSION 0.6
+#   drivers/dw1000/uwb_frames.h   <- contracts/uwb/uwb_frames.h @ UWB_PROTOCOL_VERSION 0.7
 #
 # drivers/dw1000/uwb_contract_version.h (local to this repo, not vendored)
 # enforces the uwb_frames.h pin at compile time: it #errors if
-# UWB_PROTOCOL_VERSION_MAJOR/MINOR ever drift from 0.6 without this file
+# UWB_PROTOCOL_VERSION_MAJOR/MINOR ever drift from 0.7 without this file
 # being updated to match.
 #
 # To upgrade:
@@ -28,4 +28,4 @@
 #      drivers/dw1000/uwb_contract_version.h to match the new uwb_frames.h.
 #   5. Run 'west build' and 'west twister -p unit_testing -T tests/'.
 UWB_CONTRACTS_PHY_VERSION=0.6
-UWB_CONTRACTS_FRAMES_VERSION=0.6
+UWB_CONTRACTS_FRAMES_VERSION=0.7
