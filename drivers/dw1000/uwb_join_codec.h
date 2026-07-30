@@ -36,6 +36,49 @@ extern "C" {
 #define UWB_EUI64_LEN  8u
 
 /**
+ * @brief Phase-2 tracking role a tag runs (ADR-048 SS1/SS7): the existing
+ *        TDoA blinker (uwb_tracking.c) or the DS-TWR tracking initiator
+ *        (twr_initiator.c, UWB-357). Mode is per-installation, learned by the
+ *        tag over the air at join (this codec's SLOT_ASSIGNMENT), never from
+ *        flashed/compile-time config (ADR-011).
+ *
+ * @attention
+ * contracts/uwb v0.7 (the pinned wire format, CONTRACTS_VERSION) does NOT yet
+ * carry a positioning-mode field anywhere on the wire -- ADR-048 SS1
+ * anticipates the SLOT_ASSIGNMENT reply / coordinator beacon conveying it,
+ * but the exact byte-level encoding is coordinated with the anchor-side
+ * coordinator (UWB-359) plus a contracts/uwb version bump, neither of which
+ * exist yet. Until that lands, uwb_parse_slot_assignment() always reports
+ * UWB_POSITIONING_MODE_TDOA (preserving today's only behaviour, see
+ * uwb_join_codec.c) -- this enum and the uwb_slot_assignment_t field below
+ * exist now so the tag-side mode-dispatch plumbing (uwb_join.h's
+ * uwb_join_result_t, uwb_join_track.c -- UWB-363) can be built and tested,
+ * ready to switch on a real decoded value the moment the wire field exists,
+ * without another API change.
+ */
+typedef enum {
+    UWB_POSITIONING_MODE_TDOA = 0,   /**< TDoA blinker (uwb_tracking.c). Default
+                                           / current-only wire behaviour. */
+    UWB_POSITIONING_MODE_DS_TWR = 1, /**< DS-TWR tracking initiator
+                                           (twr_initiator.c, UWB-357). */
+} uwb_positioning_mode_t;
+
+/**
+ * @brief Is @p mode one of the recognised uwb_positioning_mode_t values?
+ *
+ * Pure validation, no radio/timing state -- used by callers (e.g.
+ * uwb_join_track.c's mode dispatch, UWB-363) as the "unknown mode" guard: a
+ * value outside {UWB_POSITIONING_MODE_TDOA, UWB_POSITIONING_MODE_DS_TWR} (a
+ * corrupt/future/not-yet-understood wire value) must never be dispatched to
+ * either tracking role.
+ *
+ * @param mode  Value to validate.
+ * @return  true iff @p mode is UWB_POSITIONING_MODE_TDOA or
+ *          UWB_POSITIONING_MODE_DS_TWR.
+ */
+bool uwb_positioning_mode_is_valid(uwb_positioning_mode_t mode);
+
+/**
  * @brief Result of parsing a SLOT_ASSIGNMENT frame (UWB-259).
  *
  * Mirrors the wire fields of uwb_slot_assignment_payload_t
@@ -52,6 +95,13 @@ typedef struct {
     uint8_t  slot_idx;                     /**< Assigned TDMA slot index.     */
     uint8_t  slot_count;                   /**< Total slots in the superframe. */
     uint16_t slot_duration_us;             /**< Slot duration, microseconds.  */
+    uwb_positioning_mode_t positioning_mode; /**< Phase-2 tracking role this
+                                                   tag must run (see the
+                                                   uwb_positioning_mode_t doc
+                                                   above -- NOT YET wire-carried,
+                                                   always UWB_POSITIONING_MODE_TDOA
+                                                   until UWB-359 lands the real
+                                                   field). */
 } uwb_slot_assignment_t;
 
 /**

@@ -96,7 +96,21 @@ int uwb_parse_slot_assignment(const uint8_t *buf, size_t len,
     out->slot_count = frame->payload.slot_count;
     out->slot_duration_us = read_le16(frame->payload.slot_duration_us);
 
+    /* contracts/uwb v0.7's uwb_slot_assignment_payload_t does not (yet) carry
+     * a positioning-mode byte -- see uwb_join_codec.h's uwb_positioning_mode_t
+     * doc. Always TDoA until UWB-359 lands the real wire field. */
+    out->positioning_mode = UWB_POSITIONING_MODE_TDOA;
+
     return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * Positioning-mode validation
+ * --------------------------------------------------------------------------- */
+
+bool uwb_positioning_mode_is_valid(uwb_positioning_mode_t mode)
+{
+    return mode == UWB_POSITIONING_MODE_TDOA || mode == UWB_POSITIONING_MODE_DS_TWR;
 }
 
 /* ---------------------------------------------------------------------------

@@ -239,10 +239,12 @@ static uwb_join_step_outcome_t step_await(const uwb_join_config_t *cfg,
             state->result.slot_idx = parsed.slot_idx;
             state->result.slot_count = parsed.slot_count;
             state->result.slot_duration_us = parsed.slot_duration_us;
+            state->result.positioning_mode = parsed.positioning_mode;
 
-            LOG_INF("Joined: short_addr=0x%04X slot=%u/%u duration=%uus",
+            LOG_INF("Joined: short_addr=0x%04X slot=%u/%u duration=%uus mode=%d",
                     parsed.short_addr, (unsigned)parsed.slot_idx,
-                    (unsigned)parsed.slot_count, (unsigned)parsed.slot_duration_us);
+                    (unsigned)parsed.slot_count, (unsigned)parsed.slot_duration_us,
+                    (int)parsed.positioning_mode);
 
             return UWB_JOIN_STEP_JOINED;
         }

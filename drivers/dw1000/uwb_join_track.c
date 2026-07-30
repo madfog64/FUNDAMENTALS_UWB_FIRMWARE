@@ -1,13 +1,14 @@
 /*! ----------------------------------------------------------------------------
  * @file    uwb_join_track.c
- * @brief   Orchestration seam: join (UWB-261) -> tracking (UWB-252) (UWB-263).
+ * @brief   Orchestration seam: join (UWB-261) -> Phase-2 mode dispatch
+ *          (TDoA blinker / DS-TWR initiator) (UWB-263 / UWB-363).
  *          See uwb_join_track.h for the full API doc, phase-transition
  *          rationale, and on-hardware bring-up pointer.
  *
- * Pure composition -- every actual seam (the join state machine, the
- * tracking blinker loop) is implemented and unit-tested elsewhere; this
- * module only sequences them plus the join_result -> tracking_config
- * conversion documented below.
+ * Pure composition -- every actual seam (the join state machine, the TDoA
+ * blinker loop, the DS-TWR initiator round) is implemented and unit-tested
+ * elsewhere; this module only sequences them plus the join_result ->
+ * per-mode-config conversion documented below.
  *
  * @attention
  * SPDX-License-Identifier: MIT
@@ -19,7 +20,9 @@
 
 #include <zephyr/logging/log.h>
 
+#include "twr_initiator.h"
 #include "uwb_join.h"
+#include "uwb_join_codec.h"
 #include "uwb_join_track.h"
 #include "uwb_tracking.h"
 
@@ -55,12 +58,35 @@ static uint32_t us_to_slot_duration_dtu(uint16_t slot_duration_us)
 }
 
 /*
- * Perform the join -> track transition: read the adopted uwb_join_result_t,
- * populate state->tracking_cfg from it, start a fresh tracking state, and
- * flip the phase. Called exactly once, the same uwb_join_track_step() call
- * that observes UWB_JOIN_STEP_JOINED.
+ * Outcome of adopt_and_enter_track_phase() -- which branch it took, so
+ * uwb_join_track_step() knows which uwb_join_track_outcome_t to report.
  */
-static void adopt_and_enter_track_phase(uwb_join_track_state_t *state)
+typedef enum {
+    ADOPT_TDOA,           /**< Adopted; entered UWB_JOIN_TRACK_PHASE_TRACK. */
+    ADOPT_DS_TWR,          /**< Adopted; entered
+                                 UWB_JOIN_TRACK_PHASE_TRACK_DS_TWR. */
+    ADOPT_MODE_UNKNOWN,    /**< NOT adopted -- unrecognised positioning_mode;
+                                 join state machine was reset to search again
+                                 (see uwb_join_track.h's "Unknown mode
+                                 fallback"). Phase remains
+                                 UWB_JOIN_TRACK_PHASE_JOIN. */
+    ADOPT_DEFENSIVE_FAIL,  /**< NOT adopted -- uwb_join_get_result() reported
+                                 false right after UWB_JOIN_STEP_JOINED (a
+                                 uwb_join.c bug, not a condition this seam
+                                 recovers from). Phase remains
+                                 UWB_JOIN_TRACK_PHASE_JOIN. */
+} adopt_outcome_t;
+
+/*
+ * Perform the join -> track transition: read the adopted uwb_join_result_t
+ * and dispatch on its positioning_mode (ADR-048 SS1/SS7, UWB-363) --
+ * populate state->tracking_cfg + start a fresh tracking state for TDOA, cache
+ * self_addr + reset the round counter for DS_TWR, or reset the join state
+ * machine for an unrecognised mode. Called exactly once, the same
+ * uwb_join_track_step() call that observes UWB_JOIN_STEP_JOINED.
+ */
+static adopt_outcome_t adopt_and_enter_track_phase(const uwb_join_track_config_t *cfg,
+                                                    uwb_join_track_state_t *state)
 {
     uwb_join_result_t result;
 
@@ -72,9 +98,36 @@ static void adopt_and_enter_track_phase(uwb_join_track_state_t *state)
          * than adopt a garbage config. */
         LOG_ERR("uwb_join_step() reported JOINED but uwb_join_get_result() "
                 "returned false -- staying in the join phase");
-        return;
+        return ADOPT_DEFENSIVE_FAIL;
     }
 
+    if (!uwb_positioning_mode_is_valid(result.positioning_mode)) {
+        /* See uwb_join_track.h's "Unknown mode fallback": never blink or
+         * range on an unrecognised role -- reset the join machine so the tag
+         * resumes searching (re-listen) instead of adopting a broken config
+         * or getting stuck re-reporting UWB_JOIN_STEP_ALREADY_JOINED. */
+        LOG_ERR("Adopted assignment carries an unrecognised positioning_mode "
+                "(%d) -- NOT adopting; resetting join state to search again",
+                (int)result.positioning_mode);
+        uwb_join_state_init(&state->join_state, &cfg->join);
+        return ADOPT_MODE_UNKNOWN;
+    }
+
+    state->self_addr = result.short_addr;
+
+    if (result.positioning_mode == UWB_POSITIONING_MODE_DS_TWR) {
+        state->twr_round_seq = 0;
+        state->phase = UWB_JOIN_TRACK_PHASE_TRACK_DS_TWR;
+
+        LOG_INF("Adopted assignment -- entering DS-TWR track phase: "
+                "short_addr=0x%04X",
+                result.short_addr);
+
+        return ADOPT_DS_TWR;
+    }
+
+    /* UWB_POSITIONING_MODE_TDOA -- IDENTICAL to UWB-263's original
+     * behaviour (see uwb_join_track.h's "No behavioural change" section). */
     state->tracking_cfg.self_addr = result.short_addr;
     state->tracking_cfg.slot_idx = (uint32_t)result.slot_idx;
     state->tracking_cfg.slot_count = (uint32_t)result.slot_count;
@@ -84,11 +137,13 @@ static void adopt_and_enter_track_phase(uwb_join_track_state_t *state)
     uwb_tracking_state_init(&state->tracking_state);
     state->phase = UWB_JOIN_TRACK_PHASE_TRACK;
 
-    LOG_INF("Adopted assignment -- entering track phase: short_addr=0x%04X "
+    LOG_INF("Adopted assignment -- entering TDoA track phase: short_addr=0x%04X "
             "slot=%u/%u slot_duration_us=%u (slot_duration_dtu=%u)",
             result.short_addr, (unsigned)result.slot_idx,
             (unsigned)result.slot_count, (unsigned)result.slot_duration_us,
             (unsigned)state->tracking_cfg.slot_duration_dtu);
+
+    return ADOPT_TDOA;
 }
 
 static uwb_join_track_outcome_t map_join_outcome(uwb_join_step_outcome_t outcome)
@@ -142,6 +197,21 @@ static uwb_join_track_outcome_t map_tracking_outcome(uwb_tracking_outcome_t outc
     }
 }
 
+static uwb_join_track_outcome_t map_twr_outcome(twr_initiator_status_t outcome)
+{
+    switch (outcome) {
+    case TWR_INITIATOR_ROUND_OK:
+        return UWB_JOIN_TRACK_TWR_ROUND_OK;
+    case TWR_INITIATOR_POLL_TX_ERROR:
+        return UWB_JOIN_TRACK_TWR_POLL_TX_ERROR;
+    case TWR_INITIATOR_FINAL_TX_ERROR:
+        return UWB_JOIN_TRACK_TWR_FINAL_TX_ERROR;
+    case TWR_INITIATOR_INVALID_ARGS:
+    default:
+        return UWB_JOIN_TRACK_INVALID_ARGS;
+    }
+}
+
 void uwb_join_track_state_init(uwb_join_track_state_t *state,
                                 const uwb_join_track_config_t *cfg)
 {
@@ -168,26 +238,46 @@ uwb_join_track_outcome_t uwb_join_track_step(const uwb_join_track_config_t *cfg,
             uwb_join_step(&cfg->join, &state->join_state);
 
         if (join_outcome == UWB_JOIN_STEP_JOINED) {
-            adopt_and_enter_track_phase(state);
+            adopt_outcome_t adopt_outcome = adopt_and_enter_track_phase(cfg, state);
 
-            /* adopt_and_enter_track_phase() defensively stays in the join
-             * phase if uwb_join_get_result() unexpectedly failed (see its
-             * comment) -- only report JOINED if the transition actually
-             * happened. */
-            if (state->phase == UWB_JOIN_TRACK_PHASE_TRACK) {
+            switch (adopt_outcome) {
+            case ADOPT_TDOA:
+            case ADOPT_DS_TWR:
                 return UWB_JOIN_TRACK_JOINED;
+            case ADOPT_MODE_UNKNOWN:
+                return UWB_JOIN_TRACK_MODE_UNKNOWN;
+            case ADOPT_DEFENSIVE_FAIL:
+            default:
+                return UWB_JOIN_TRACK_INVALID_ARGS;
             }
-
-            return UWB_JOIN_TRACK_INVALID_ARGS;
         }
 
         return map_join_outcome(join_outcome);
     }
 
-    /* UWB_JOIN_TRACK_PHASE_TRACK: per ADR-0039 ("Adopt"), an already-joined
-     * tag keeps its assignment across transient SYNC loss and never falls
-     * back to the join phase from here -- see uwb_join_track.h's
-     * "Phase transition" section for the full rationale. */
+    if (state->phase == UWB_JOIN_TRACK_PHASE_TRACK_DS_TWR) {
+        /* Per ADR-0039 ("Adopt") / ADR-048 SS2, mirrored for DS_TWR: an
+         * already-joined tag keeps its assignment and never falls back to
+         * the join phase from here -- see uwb_join_track.h's "Phase
+         * transition" section. DS_TWR needs no inter-anchor clock sync
+         * (ADR-048 SS2), so there is no cycle-reference gate to consult --
+         * every step attempts a fresh round. */
+        /* out=NULL -- this seam does not need the per-round timestamp/
+         * response detail (twr_initiator.h: "may be NULL if the caller only
+         * cares about the status code"); the anchors' own reception is what
+         * matters for the range solve (ADR-027 "dumb tag / edge solve"). */
+        twr_initiator_status_t twr_outcome = twr_initiator_run_round(
+            state->self_addr, state->twr_round_seq, &cfg->twr, NULL);
+
+        state->twr_round_seq++;
+
+        return map_twr_outcome(twr_outcome);
+    }
+
+    /* UWB_JOIN_TRACK_PHASE_TRACK (TDOA): per ADR-0039 ("Adopt"), an
+     * already-joined tag keeps its assignment across transient SYNC loss and
+     * never falls back to the join phase from here -- see
+     * uwb_join_track.h's "Phase transition" section for the full rationale. */
     uwb_tracking_outcome_t tracking_outcome = uwb_tracking_run_cycle(
         &state->tracking_cfg, &state->tracking_state, cfg->tracking_sync_timeout_us);
 
@@ -196,5 +286,6 @@ uwb_join_track_outcome_t uwb_join_track_step(const uwb_join_track_config_t *cfg,
 
 bool uwb_join_track_is_tracking(const uwb_join_track_state_t *state)
 {
-    return state != NULL && state->phase == UWB_JOIN_TRACK_PHASE_TRACK;
+    return state != NULL && (state->phase == UWB_JOIN_TRACK_PHASE_TRACK ||
+                              state->phase == UWB_JOIN_TRACK_PHASE_TRACK_DS_TWR);
 }

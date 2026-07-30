@@ -174,6 +174,13 @@ ZTEST(join_codec, test_parse_slot_assignment_field_recovery)
     zassert_equal(parsed.slot_count, 0x18, "slot_count");
     zassert_equal(parsed.slot_duration_us, 500,
         "slot_duration_us: expected 500, got %u", parsed.slot_duration_us);
+
+    /* contracts/uwb v0.7 does not (yet) carry a wire positioning-mode field
+     * (see uwb_join_codec.h's uwb_positioning_mode_t doc, UWB-363) -- every
+     * parsed SLOT_ASSIGNMENT reports UWB_POSITIONING_MODE_TDOA today. */
+    zassert_equal(parsed.positioning_mode, UWB_POSITIONING_MODE_TDOA,
+        "positioning_mode must be UWB_POSITIONING_MODE_TDOA (the only value "
+        "the pinned v0.7 wire format can produce)");
 }
 
 /* ---------------------------------------------------------------------------
@@ -291,4 +298,39 @@ ZTEST(join_codec, test_join_assignment_is_for_me_null_inputs)
         "NULL eui64_self must return false");
     zassert_false(uwb_join_assignment_is_for_me(my_eui64, NULL),
         "NULL parsed must return false");
+}
+
+/* ---------------------------------------------------------------------------
+ * Test 8 — uwb_positioning_mode_is_valid() (UWB-363)
+ *
+ * The pure validity predicate the tag-side mode dispatch (uwb_join_track.c)
+ * uses as its "unknown mode -> safe idle, re-listen" guard (see
+ * uwb_join_track.h's "Unknown mode fallback" section) -- exhaustively
+ * unit-tested here since the wire format cannot yet drive an actual
+ * end-to-end "unknown mode adopted" scenario (contracts/uwb v0.7 has no
+ * mode field at all, so uwb_parse_slot_assignment() can never itself produce
+ * anything but UWB_POSITIONING_MODE_TDOA -- see uwb_join_codec.h's
+ * uwb_positioning_mode_t doc).
+ * --------------------------------------------------------------------------- */
+
+ZTEST(join_codec, test_positioning_mode_is_valid_tdoa)
+{
+    zassert_true(uwb_positioning_mode_is_valid(UWB_POSITIONING_MODE_TDOA),
+        "UWB_POSITIONING_MODE_TDOA must be valid");
+}
+
+ZTEST(join_codec, test_positioning_mode_is_valid_ds_twr)
+{
+    zassert_true(uwb_positioning_mode_is_valid(UWB_POSITIONING_MODE_DS_TWR),
+        "UWB_POSITIONING_MODE_DS_TWR must be valid");
+}
+
+ZTEST(join_codec, test_positioning_mode_is_valid_rejects_unrecognised_values)
+{
+    /* Any value outside {TDOA, DS_TWR} must be rejected -- e.g. a
+     * corrupt/future wire byte once UWB-359 lands the real field. */
+    zassert_false(uwb_positioning_mode_is_valid((uwb_positioning_mode_t)2),
+        "value 2 must be rejected");
+    zassert_false(uwb_positioning_mode_is_valid((uwb_positioning_mode_t)0xFF),
+        "value 0xFF must be rejected");
 }

@@ -49,11 +49,13 @@
 #include "deca_regs.h"
 #include "dw1000_ranging.h"
 #include "mock_deca_driver.h"
+#include "twr_initiator.h"
 #include "uwb_blink_codec.h"
 #include "uwb_frames.h"
 #include "uwb_join.h"
 #include "uwb_join_codec.h"
 #include "uwb_join_track.h"
+#include "uwb_track_codec.h"
 
 /* ---------------------------------------------------------------------------
  * Suite setup / teardown
@@ -116,6 +118,17 @@ static uwb_join_track_config_t make_default_cfg(void)
     cfg.join.tx_margin_dtu = 1000;
 
     cfg.tracking_sync_timeout_us = 1000;
+
+    /* DS_TWR round config -- unused while the TDOA branch is dispatched
+     * (every test in this suite until the DS_TWR-specific tests below), but
+     * harmless to always populate. expected_anchor_count defaults to 0 here
+     * (see this file's DS_TWR test comments for why) -- tests that want a
+     * real response exchange override it. */
+    cfg.twr.now_get = stub_now_get;
+    cfg.twr.poll_tx_margin_dtu = 1000;
+    cfg.twr.final_delay_dtu = 200000;
+    cfg.twr.response_timeout_us = 1000;
+    cfg.twr.expected_anchor_count = 0;
 
     return cfg;
 }
@@ -296,6 +309,19 @@ ZTEST(uwb_join_track, test_join_then_track_adopts_config_for_blink)
     zassert_true(state.tracking_cfg.slot_duration_dtu > 0,
         "tracking_cfg.slot_duration_dtu must be derived (non-zero) from the "
         "adopted slot_duration_us");
+
+    /* contracts/uwb v0.7 does not (yet) carry a wire positioning-mode field
+     * (see uwb_join_codec.h's uwb_positioning_mode_t doc) -- every adopted
+     * SLOT_ASSIGNMENT today decodes to UWB_POSITIONING_MODE_TDOA, and this
+     * is what selects the TDOA branch below (UWB_JOIN_TRACK_PHASE_TRACK, not
+     * _TRACK_DS_TWR) -- see test_ds_twr_phase_dispatches_to_twr_initiator_
+     * round() for the DS_TWR branch's dispatch coverage. */
+    zassert_equal(state.join_state.result.positioning_mode, UWB_POSITIONING_MODE_TDOA,
+        "adopted positioning_mode must be UWB_POSITIONING_MODE_TDOA (the "
+        "only value contracts/uwb v0.7 can produce today)");
+    zassert_equal(state.phase, UWB_JOIN_TRACK_PHASE_TRACK,
+        "UWB_POSITIONING_MODE_TDOA must dispatch to UWB_JOIN_TRACK_PHASE_TRACK "
+        "(not _TRACK_DS_TWR)");
 
     /* Step 3: first tracking cycle -- a SYNC is heard, the blink must be
      * built + scheduled using the ADOPTED config. */
@@ -483,6 +509,132 @@ ZTEST(uwb_join_track, test_sync_loss_after_track_does_not_rejoin)
 
     zassert_equal(state.phase, UWB_JOIN_TRACK_PHASE_TRACK,
         "must still be in the track phase after sustained sync loss");
+}
+
+/* =============================================================================
+ * DS_TWR mode dispatch (UWB-363): once in UWB_JOIN_TRACK_PHASE_TRACK_DS_TWR,
+ * uwb_join_track_step() must drive twr_initiator_run_round() (UWB-357), NOT
+ * uwb_tracking_run_cycle() -- proving the "if ds_twr, run the initiator"
+ * branch of the ticket's mode dispatch.
+ *
+ * contracts/uwb v0.7's SLOT_ASSIGNMENT cannot (yet) carry
+ * UWB_POSITIONING_MODE_DS_TWR over the air (see uwb_join_codec.h's
+ * uwb_positioning_mode_t doc) -- these tests therefore construct the state
+ * directly in the DS_TWR track phase (state.phase / state.self_addr /
+ * state.twr_round_seq), exactly the fields
+ * adopt_and_enter_track_phase()/uwb_join_track.c would populate on a real
+ * ds_twr adopt once UWB-359 exists, and exercise ONLY the per-cycle dispatch
+ * execution (the part of this ticket that IS fully wire-independent) rather
+ * than the join->adopt transition itself. See uwb_join_track.h's top-of-file
+ * "No behavioural change" / "Unknown mode fallback" sections for the full
+ * rationale.
+ *
+ * expected_anchor_count = 0 (see make_default_cfg()) keeps these tests off
+ * the RX-queue machinery tests/twr_initiator/ needs (0 anchors expected means
+ * twr_initiator_run_round() makes ZERO dw1000_rx() calls, per its own doc) --
+ * exhaustive DS-TWR round behaviour (response collection, timeouts,
+ * duplicates, etc.) is tests/twr_initiator/'s job, already done (UWB-357);
+ * this suite only needs to prove uwb_join_track_step() REACHES it.
+ * ========================================================================= */
+ZTEST(uwb_join_track, test_ds_twr_phase_dispatches_to_twr_initiator_round)
+{
+    uwb_join_track_config_t cfg = make_default_cfg();
+    uwb_join_track_state_t state;
+    const uint16_t adopted_short_addr = 0x00BBu;
+
+    uwb_join_track_state_init(&state, &cfg);
+
+    /* Simulate having just adopted a ds_twr-mode assignment (see this test
+     * block's top-of-file comment for why this is constructed directly). */
+    state.phase = UWB_JOIN_TRACK_PHASE_TRACK_DS_TWR;
+    state.self_addr = adopted_short_addr;
+    state.twr_round_seq = 0;
+
+    zassert_true(uwb_join_track_is_tracking(&state),
+        "UWB_JOIN_TRACK_PHASE_TRACK_DS_TWR must report as tracking");
+
+    arm_tx_ok();
+    uwb_join_track_outcome_t outcome = uwb_join_track_step(&cfg, &state);
+
+    zassert_equal(outcome, UWB_JOIN_TRACK_TWR_ROUND_OK,
+        "expected UWB_JOIN_TRACK_TWR_ROUND_OK; got %d", (int)outcome);
+    zassert_equal(state.phase, UWB_JOIN_TRACK_PHASE_TRACK_DS_TWR,
+        "must remain in the DS_TWR track phase (terminal, like TDOA)");
+    zassert_equal(state.twr_round_seq, 1,
+        "twr_round_seq must be incremented after one DS_TWR step()");
+
+    /* A DS-TWR round is TWO dw1000_tx_at() calls (TRACK_POLL, TRACK_FINAL),
+     * NOT the single blink dw1000_tx_at() the TDOA branch would have made --
+     * this is the concrete proof the initiator ran, not the blinker. */
+    zassert_equal(mock_tx_state.writetxdata_call_count, 2,
+        "a DS_TWR round must make exactly two dwt_writetxdata() calls "
+        "(TRACK_POLL, TRACK_FINAL); got %d",
+        mock_tx_state.writetxdata_call_count);
+
+    /* The LAST captured TX (mock_tx_state.writetxdata_buf) is TRACK_FINAL --
+     * confirm its shape/frame_type/src_addr, none of which is TAG_BLINK- or
+     * JOIN_REQUEST-shaped. */
+    zassert_equal(mock_tx_state.writetxdata_len,
+        (uint16)(UWB_TRACK_FINAL_FRAME_SIZE(0) + 2u),
+        "TRACK_FINAL writetxdata length must be the 0-response PSDU size + "
+        "2-byte CRC (expected_anchor_count=0 -- see this suite's cfg); got %u",
+        (unsigned)mock_tx_state.writetxdata_len);
+
+    const uwb_track_final_frame_t *final_frame =
+        (const uwb_track_final_frame_t *)mock_tx_state.writetxdata_buf;
+
+    zassert_equal(final_frame->hdr.frame_type, (uint8_t)UWB_FRAME_TYPE_TRACK_FINAL,
+        "the transmitted frame must be TRACK_FINAL-shaped, not a blink/JOIN_REQUEST");
+    zassert_equal(decode_le16(final_frame->hdr.mac.src_addr), adopted_short_addr,
+        "TRACK_FINAL MAC src_addr must be the DS_TWR-adopted short_addr");
+    zassert_equal(final_frame->payload.response_count, 0,
+        "expected_anchor_count=0 means zero responses collected");
+}
+
+ZTEST(uwb_join_track, test_ds_twr_round_seq_increments_across_cycles)
+{
+    uwb_join_track_config_t cfg = make_default_cfg();
+    uwb_join_track_state_t state;
+    int i;
+
+    uwb_join_track_state_init(&state, &cfg);
+    state.phase = UWB_JOIN_TRACK_PHASE_TRACK_DS_TWR;
+    state.self_addr = 0x00CCu;
+    state.twr_round_seq = 0;
+
+    for (i = 0; i < 5; i++) {
+        arm_tx_ok();
+        uwb_join_track_outcome_t outcome = uwb_join_track_step(&cfg, &state);
+
+        zassert_equal(outcome, UWB_JOIN_TRACK_TWR_ROUND_OK,
+            "cycle %d: expected UWB_JOIN_TRACK_TWR_ROUND_OK; got %d", i, (int)outcome);
+        zassert_equal(state.twr_round_seq, (uint16_t)(i + 1),
+            "cycle %d: twr_round_seq must be exactly %d after this call", i, i + 1);
+    }
+}
+
+ZTEST(uwb_join_track, test_ds_twr_poll_tx_failure_reported)
+{
+    uwb_join_track_config_t cfg = make_default_cfg();
+    uwb_join_track_state_t state;
+
+    uwb_join_track_state_init(&state, &cfg);
+    state.phase = UWB_JOIN_TRACK_PHASE_TRACK_DS_TWR;
+    state.self_addr = 0x00DDu;
+    state.twr_round_seq = 0;
+
+    /* Every dwt_starttx() call fails -- with expected_anchor_count=0, the
+     * FIRST (and only, before any RX would happen) starttx is TRACK_POLL's,
+     * so this deterministically exercises the POLL failure path. */
+    mock_starttx_state.return_value = DWT_ERROR;
+
+    uwb_join_track_outcome_t outcome = uwb_join_track_step(&cfg, &state);
+
+    zassert_equal(outcome, UWB_JOIN_TRACK_TWR_POLL_TX_ERROR,
+        "expected UWB_JOIN_TRACK_TWR_POLL_TX_ERROR; got %d", (int)outcome);
+    zassert_equal(state.phase, UWB_JOIN_TRACK_PHASE_TRACK_DS_TWR,
+        "a failed round must NOT fall back to the join phase (mirrors TDOA's "
+        "UWB_TRACKING_MISSED_WINDOW -- the seam never re-joins on its own)");
 }
 
 /* =============================================================================
