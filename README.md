@@ -560,6 +560,77 @@ relying on any of it.
 
 ---
 
+## Anchor role/target (UWB-368, ADR-049)
+
+Per **ADR-0049** (`docs/adr/0049-anchor-pi-gateway-dwm1001-firmware.md`,
+`FUNDAMENTALS_SPORTS` repo), this repo now builds **two roles off the same
+shared `drivers/dw1000/` layer**: the tag app documented above, and a second,
+top-level **anchor** application, `anchor_firmware/`. The DWM1001's DW1000 SPI
+bus is internal to the module (wired to the on-module nRF52832, not exposed to
+a Raspberry Pi's GPIO header), so anchor radio logic — DW1000 driver, DS-TWR/
+TDoA ranging, timestamping — now runs as nRF firmware; the Pi becomes a USB<->
+MQTT gateway (`FUNDAMENTALS_ANCHOR`), talking to this firmware over a framed
+protocol on the DWM1001-DEV's USB cable (`contracts/anchor-link`, pinned at
+`CONTRACTS_VERSION`).
+
+**UWB-368 scope (this ticket):** the anchor application skeleton + the Pi<->nRF
+link bring-up only — DW1000 init/config, the anchor-link frame codec (CONFIG
+decode; STATUS/heartbeat and stub REPORT_DS_TWR/REPORT_TDOA encode), and a
+periodic heartbeat. **No ranging exchange runs yet** — the DS-TWR responder
+(UWB-369), coordinator/scheduler (UWB-370), and TDoA passive-RX path are later
+subissues.
+
+### Build
+
+```sh
+west build -b nrf52dk_nrf52832 anchor_firmware
+```
+
+Plain Zephyr app build — no `--sysbuild`/MCUboot for this target (anchor OTA
+is deferred, ADR-0049 §5); same build shape as every `samples/<x>` app in
+this repo (see `anchor_firmware/CMakeLists.txt`'s header comment for why it
+compiles `drivers/dw1000/` sources directly rather than `add_subdirectory()`
+-- the app lives one level below the repo root, like `samples/`). CI builds
+this target on every push/PR (`west-build-anchor` job,
+`.github/workflows/build.yml`).
+
+### Flash
+
+```sh
+west flash
+```
+
+### The Pi<->nRF link is UART0, not a native USB device stack
+
+The nRF52832 has **no native USB peripheral** — ADR-0049's "USB CDC-ACM
+(Zephyr USB device stack)" wording describes the *outcome* (the anchor
+enumerates as `/dev/ttyACM*` on the Pi), not the literal on-chip mechanism.
+What actually carries the protocol is the nRF52832's physical **UART0**,
+bridged to a genuine CDC-ACM enumeration by the DWM1001-DEV/`nrf52dk_nrf52832`
+board's onboard SEGGER debug probe — the exact same path this repo's tag app
+already uses for RTT-less log viewing (see "Viewing logs" above). UART0 is
+reserved for the binary `contracts/anchor-link` frame stream here
+(`CONFIG_UART_CONSOLE=n`, `CONFIG_LOG_BACKEND_UART=n` in
+`anchor_firmware/prj.conf`); human-readable logs go to RTT instead. See
+**[`docs/anchor_bringup.md`](docs/anchor_bringup.md)** for the full
+corrected explanation and the flash + link bring-up + CONFIG-> heartbeat
+round-trip procedure.
+
+### Host-tested vs. hardware-only
+
+`tests/anchor_link_codec/` (ztest/`unit_testing`) exercises the anchor-link
+frame codec (`anchor_firmware/src/anchor_link_codec.c`) byte-exact against
+golden fixtures generated from `contracts/anchor-link/validate.py` --
+CONFIG decode, STATUS/REPORT_DS_TWR/REPORT_TDOA encode, frame-envelope
+version/CRC checks, and malformed-frame rejection. The UART transport itself
+(`anchor_firmware/src/anchor_link_uart.c`) and the DW1000 bring-up
+(`dw1000_port_init()`/`dw1000_configure()`, reused unchanged from the tag
+app) are Zephyr-hardware-only and **not** unit tested — no physical
+DWM1001-DEV board was available to exercise them as part of implementing
+this ticket. See `docs/anchor_bringup.md` for the on-hardware checklist.
+
+---
+
 ## Project layout
 
 ```
@@ -588,11 +659,27 @@ uwb_tag_firmware/
 ├── tests/
 │   ├── image_health/           # ztest host suite for image_health_evaluate() (UWB-266)
 │   ├── ble_adv_policy/         # ztest host suite for ble_adv_policy_should_advertise() (UWB-320)
-│   └── battery/                # ztest host suite for the battery conversion helpers (UWB-322)
+│   ├── battery/                # ztest host suite for the battery conversion helpers (UWB-322)
+│   └── anchor_link_codec/      # ztest host suite for anchor_firmware's frame codec (UWB-368)
 ├── boards/
 │   └── nrf52dk_nrf52832.overlay  # DWM1001 SPI1/GPIO pin mapping for DW1000 + battery SAADC channel (UWB-322)
 ├── docs/
-│   └── ota.md                   # flash + BLE-DFU procedure, bring-up checklist (UWB-267)
+│   ├── ota.md                   # flash + BLE-DFU procedure, bring-up checklist (UWB-267)
+│   └── anchor_bringup.md        # anchor flash + link + CONFIG->heartbeat bring-up (UWB-368)
+├── anchor_firmware/             # anchor role/target -- second app, shares drivers/dw1000/ (UWB-368, ADR-0049)
+│   ├── CMakeLists.txt
+│   ├── Kconfig
+│   ├── prj.conf
+│   ├── VERSION
+│   ├── boards/
+│   │   └── nrf52dk_nrf52832.overlay  # same DW1000 SPI1 pin mapping as the tag app's overlay
+│   └── src/
+│       ├── main.c                # anchor main loop: DW1000 init, CONFIG apply, heartbeat -- no ranging yet
+│       ├── anchor_link.h          # vendored contracts/anchor-link/anchor_link.h @ v0.2 (CONTRACTS_VERSION)
+│       ├── anchor_link_codec.h    # frame codec API (host-testable, tests/anchor_link_codec/)
+│       ├── anchor_link_codec.c    # pure encode/decode -- no Zephyr includes
+│       ├── anchor_link_uart.h     # UART transport API
+│       └── anchor_link_uart.c     # Zephyr-side interrupt-driven UART RX + framing (not unit tested)
 └── README.md                   # this file
 ```
 
@@ -627,6 +714,13 @@ Upcoming additions (later subissues):
   UWB-267) — **done**, see "MCUboot & OTA" above and `docs/ota.md`. This
   closes out the ADR-0040 OTA epic.
 - `.github/workflows/` — CI build + twister (UWB-91 or dedicated ticket)
+- Anchor role/target skeleton + Pi<->nRF anchor-link bring-up (ADR-0049,
+  UWB-368) — **done**, see "Anchor role/target (UWB-368, ADR-0049)" above and
+  `docs/anchor_bringup.md`. DS-TWR responder exchange (UWB-369), coordinator/
+  scheduler (UWB-370), TDoA passive-RX timestamping, and the Pi-side reader
+  (UWB-371, `FUNDAMENTALS_ANCHOR` repo, built in parallel) are separate,
+  not-yet-implemented follow-ons — `anchor_firmware/` sends a heartbeat and
+  applies `CONFIG`, but runs no ranging exchange yet.
 
 ---
 

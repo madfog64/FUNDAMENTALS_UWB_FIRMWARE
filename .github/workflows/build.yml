@@ -1,6 +1,6 @@
 # Firmware Build CI
 #
-# Three jobs:
+# Four jobs:
 #
 #   west-build  — cross-compiles for nrf52dk_nrf52832 (arm-zephyr-eabi) using
 #                 sysbuild (--sysbuild), which additionally builds the
@@ -17,6 +17,15 @@
 #                 on top of prj.conf via CMakeLists.txt's EXTRA_CONF_FILE)
 #                 also compiles, links, and signs cleanly. See README.md
 #                 "Power-management profile" for what this flag changes.
+#
+#   west-build-anchor — cross-compiles the anchor role/target
+#                 (anchor_firmware/, UWB-368, ADR-049) for the same
+#                 nrf52dk_nrf52832 stand-in board. Plain Zephyr app build, no
+#                 sysbuild/MCUboot (anchor OTA is a later, deferred ticket
+#                 per ADR-049 §5) -- same build shape as every samples/<x>
+#                 app in this repo. Fails on any compile or link error;
+#                 proves the shared drivers/dw1000/ layer still builds
+#                 cleanly against a second application target.
 #
 #   twister     — runs host-side ztests on the 'unit_testing' platform.
 #                 Scans all tests/ subdirectories (UWB-94: devid suite;
@@ -185,12 +194,59 @@ jobs:
           if-no-files-found: warn
 
   # ---------------------------------------------------------------------------
+  # Job: west-build-anchor — anchor role/target (anchor_firmware/, UWB-368,
+  # ADR-049). Plain Zephyr app build (no sysbuild/MCUboot -- anchor OTA is
+  # deferred, ADR-049 §5) for the same nrf52dk_nrf52832 stand-in board the
+  # tag app builds for. Compiles the shared drivers/dw1000/ sources
+  # directly into this second application target (see anchor_firmware/
+  # CMakeLists.txt's header comment for why add_subdirectory() is not used
+  # here, same rationale as every samples/<x> app) -- this job is what
+  # proves that reuse doesn't break either target.
+  # ---------------------------------------------------------------------------
+  west-build-anchor:
+    name: west build (anchor_firmware / nrf52dk_nrf52832, ADR-049)
+    runs-on: self-hosted
+
+    steps:
+      - name: Checkout firmware source
+        uses: actions/checkout@d632683dd7b4114ad314bca15554477dd762a938  # v4.2.0
+        with:
+          path: uwb_tag_firmware
+
+      - name: Set up Zephyr project (west + NCS + Zephyr SDK)
+        uses: zephyrproject-rtos/action-zephyr-setup@5ec39f5cba83346d83a836dfed1524270c660e28  # v1.0.14
+        with:
+          app-path: uwb_tag_firmware
+          toolchains: arm-zephyr-eabi
+
+      - name: Build anchor firmware
+        run: west build -b nrf52dk_nrf52832 uwb_tag_firmware/anchor_firmware
+
+      - name: Upload anchor firmware image
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uwb-anchor-firmware
+          path: |
+            build/zephyr/zephyr.hex
+            build/zephyr/zephyr.elf
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------
   # Job: twister — host-side ztest execution (unit_testing platform)
   #
   # Scans all subdirectories under tests/ for testcase.yaml files and runs
   # them as native Linux executables on the 'unit_testing' platform.
   #
-  # Current suites (alphabetical):
+  # Current suites (alphabetical, not exhaustive -- see each tests/<x>/
+  # directory for the full, current list):
+  #   tests/anchor_link_codec/ — anchor_link.codec (UWB-368, ADR-049)
+  #     Pure byte-codec suite for the Pi<->nRF anchor-link protocol
+  #     (anchor_firmware/src/anchor_link_codec.c): CONFIG decode, STATUS/
+  #     REPORT_DS_TWR/REPORT_TDOA encode, frame-envelope version/CRC/
+  #     resync checks, byte-exact against golden fixtures generated from
+  #     contracts/anchor-link/validate.py (see that test file's header
+  #     comment).
   #   tests/dw1000_config/  — dw1000.config (UWB-155)
   #     Mocks dwt_initialise/dwt_configure/dwt_configuretxrf at function level
   #     to verify the PHY config values match contracts/uwb/phy_config.h v0.6.
