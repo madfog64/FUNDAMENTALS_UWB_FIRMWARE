@@ -27,6 +27,11 @@ target_sources(app PRIVATE
     ${DW1000_DIR}/uwb_join_codec.c
     ${DW1000_DIR}/uwb_join.c
     ${DW1000_DIR}/uwb_tracking.c
+    ${DW1000_DIR}/twr_initiator.c    # DS-TWR tracking initiator (UWB-357)
+    ${DW1000_DIR}/uwb_track_codec.c  # DS-TWR tracking frame codec (UWB-357),
+                                      # reused by twr_initiator.c
+    ${DW1000_DIR}/uwb_twr_codec.c    # 40-bit timestamp helpers (UWB-230),
+                                      # reused by uwb_track_codec.c
     ${DW1000_DIR}/uwb_join_track.c
 )
 

@@ -111,3 +111,53 @@ config TAG_JOIN_TRACK_SAMPLE_TX_MARGIN_DTU
 	  (drivers/dw1000/Kconfig) -- comfortably longer than the CPU
 	  processing time between reading "now" and the DW1000 actually
 	  arming the scheduled TX.
+
+# ---------------------------------------------------------------------------
+# DS-TWR tracking round config (UWB-363). Forwarded to
+# uwb_join_track_config_t::twr (twr_initiator_config_t, twr_initiator.h,
+# UWB-357) -- used ONLY if/when this tag ever adopts a ds_twr-mode
+# SLOT_ASSIGNMENT (ADR-048 SS1/SS7). contracts/uwb v0.7 cannot yet convey
+# ds_twr mode over the air (see drivers/dw1000/uwb_join_codec.h's
+# uwb_positioning_mode_t doc, UWB-359 tracked separately) -- every real join
+# today adopts tdoa, so these options are inert on real hardware until then.
+# ---------------------------------------------------------------------------
+
+config TAG_JOIN_TRACK_SAMPLE_TWR_POLL_TX_MARGIN_DTU
+	int "Margin added to 'now' when scheduling a DS-TWR TRACK_POLL's delayed TX (DTU)"
+	default 127795200
+	range 0 2000000000
+	help
+	  Forwarded to twr_initiator_config_t::poll_tx_margin_dtu -- see
+	  twr_initiator.h's "Injected seam" section (mirrors
+	  TAG_JOIN_TRACK_SAMPLE_TX_MARGIN_DTU's rationale for JOIN_REQUEST).
+
+config TAG_JOIN_TRACK_SAMPLE_TWR_FINAL_DELAY_DTU
+	int "Delay from TRACK_POLL's T1 to TRACK_FINAL's scheduled T5 (DTU)"
+	default 200000
+	range 0 2000000000
+	help
+	  Forwarded to twr_initiator_config_t::final_delay_dtu -- must be long
+	  enough to cover every provisioned anchor's TRACK_RESPONSE sub-slot
+	  plus guard time (ADR-048 SS2/SS7); a per-installation empirical
+	  constant, not derived here. Default matches
+	  tests/twr_initiator's fixture value as a conservative bring-up
+	  starting point.
+
+config TAG_JOIN_TRACK_SAMPLE_TWR_RESPONSE_TIMEOUT_US
+	int "RX timeout for each DS-TWR TRACK_RESPONSE sub-slot attempt (microseconds)"
+	default 1000
+	range 0 4000000
+	help
+	  Forwarded to twr_initiator_config_t::response_timeout_us.
+
+config TAG_JOIN_TRACK_SAMPLE_TWR_EXPECTED_ANCHOR_COUNT
+	int "Number of provisioned anchor response sub-slots per DS-TWR round"
+	default 4
+	range 0 14
+	help
+	  Forwarded to twr_initiator_config_t::expected_anchor_count (capped
+	  internally at UWB_TRACK_FINAL_MAX_RESPONSES = 14, uwb_frames.h). NOT
+	  a hard minimum -- a sub-slot that times out is simply skipped (see
+	  twr_initiator.h). Real slot/response-schedule provisioning is a
+	  separate concern (anchor repo, UWB-359); this sample hand-configures
+	  a placeholder for bring-up.

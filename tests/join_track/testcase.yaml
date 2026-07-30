@@ -7,4 +7,4 @@ tests:
   dw1000.join_track:
     type: unit
     extra_args: M64_MODE=1
-    tags: dw1000 join tracking uwb-263
+    tags: dw1000 join tracking uwb-263 uwb-363

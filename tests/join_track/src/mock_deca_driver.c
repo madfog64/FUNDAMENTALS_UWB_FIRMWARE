@@ -182,6 +182,7 @@ int dwt_writetxdata(uint16 txFrameLength, uint8 *txFrameBytes, uint16 txBufferOf
     uint16 copy_len = txFrameLength;
 
     mock_tx_state.writetxdata_called = 1;
+    mock_tx_state.writetxdata_call_count++;
     mock_tx_state.writetxdata_len    = txFrameLength;
     mock_tx_state.writetxdata_offset = txBufferOffset;
 
@@ -208,10 +209,25 @@ void dwt_writetxfctrl(uint16 txFrameLength, uint16 txBufferOffset, int ranging)
 
 /* ---------------------------------------------------------------------------
  * Mock dwt_starttx
+ *
+ * On success, latches SYS_STATUS_TXFRS into mock_reg_state.sys_status so
+ * dw1000_tx_at()'s post-dwt_starttx() completion poll observes the
+ * transmission as instantly complete -- mirrors real DW1000 behaviour (a
+ * successful TX always sets TXFRS) and lets a single test drive MULTIPLE
+ * dw1000_tx_at() calls in a row (e.g. twr_initiator_run_round()'s TRACK_POLL
+ * then TRACK_FINAL, UWB-363) without needing to re-arm sys_status between
+ * them by hand -- each dw1000_tx_at() call clears the bit it observed via
+ * dwt_write32bitoffsetreg()'s write-1-to-clear emulation above, so the next
+ * dwt_starttx() call re-sets it fresh.
  * --------------------------------------------------------------------------- */
 int dwt_starttx(uint8 mode)
 {
     mock_starttx_state.called = 1;
     mock_starttx_state.mode   = mode;
+
+    if (mock_starttx_state.return_value == DWT_SUCCESS) {
+        mock_reg_state.sys_status |= SYS_STATUS_TXFRS;
+    }
+
     return mock_starttx_state.return_value;
 }

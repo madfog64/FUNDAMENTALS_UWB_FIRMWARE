@@ -39,6 +39,8 @@
  *      3-5). A SLOT_ASSIGNMENT that fails to parse, or parses but is
  *      addressed to a different tag, is ignored (does NOT reset the await
  *      window early) -- see UWB_JOIN_STEP_AWAIT_FOREIGN.
+ *      (also carries whatever @c positioning_mode the assignment adopted --
+ *      see "Injected seams" -> uwb_positioning_mode_t doc, UWB-363).
  *   4. BACKOFF + retry.  On an AWAIT window timing out with no match (or a
  *      JOIN_REQUEST TX failure), retry after a random delay drawn from a
  *      truncated-exponential window:
@@ -54,10 +56,11 @@
  *      grow the backoff window forever.
  *   5. ADOPT.  On a matching SLOT_ASSIGNMENT, the machine enters the
  *      terminal JOINED phase and exposes the adopted uwb_join_result_t
- *      (short_addr / slot_idx / slot_count / slot_duration_us) via
- *      uwb_join_get_result(). This module does NOT start blinking -- wiring
- *      the adopted config into the UWB-252 tracking loop is UWB-263's job,
- *      not this one's.
+ *      (short_addr / slot_idx / slot_count / slot_duration_us /
+ *      positioning_mode) via uwb_join_get_result(). This module does NOT
+ *      start blinking or ranging -- wiring the adopted config into the
+ *      correct UWB-252 (TDoA) or UWB-357 (DS-TWR) tracking loop is
+ *      UWB-263/UWB-363's job, not this one's.
  *
  * -----------------------------------------------------------------------
  * Injected seams (why: deterministic host-testability, no radio-primitive
@@ -249,6 +252,20 @@ typedef struct {
     uint8_t  slot_idx;           /**< Assigned TDMA slot index. */
     uint8_t  slot_count;         /**< Total slots in the superframe. */
     uint16_t slot_duration_us;   /**< Slot duration, microseconds. */
+    uwb_positioning_mode_t positioning_mode; /**< Phase-2 tracking role this
+                                                   tag must run (ADR-048 SS1/SS7:
+                                                   TDoA blinker vs DS-TWR
+                                                   initiator) -- copied verbatim
+                                                   from the adopted
+                                                   uwb_slot_assignment_t (see
+                                                   uwb_join_codec.h's
+                                                   uwb_positioning_mode_t doc for
+                                                   why this is always
+                                                   UWB_POSITIONING_MODE_TDOA
+                                                   today). Consumed by the
+                                                   join->track dispatch seam
+                                                   (uwb_join_track.c, UWB-363),
+                                                   not by this module. */
 } uwb_join_result_t;
 
 /**

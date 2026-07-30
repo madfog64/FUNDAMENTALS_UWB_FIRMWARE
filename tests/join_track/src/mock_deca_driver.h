@@ -2,17 +2,25 @@
  * @file    mock_deca_driver.h
  * @brief   Mock state for the deca_driver API functions called by
  *          dw1000_ranging.c (dw1000_rx() + dw1000_tx_at(), driven here by
- *          uwb_join_track.c's composed join (UWB-261) -> tracking (UWB-252)
- *          steps -- UWB-263 unit tests). Copied verbatim from
- *          tests/tracking/ (UWB-252) / tests/join/ (UWB-261), which
+ *          uwb_join_track.c's composed join (UWB-261) -> Phase-2 mode
+ *          dispatch (TDoA blinker (UWB-252) / DS-TWR initiator (UWB-357))
+ *          steps -- UWB-263 / UWB-363 unit tests). Originally copied verbatim
+ *          from tests/tracking/ (UWB-252) / tests/join/ (UWB-261), which
  *          themselves copied it from tests/dw1000_sync/ (UWB-242) /
- *          tests/dw1000_ranging/ (UWB-231) -- a single uwb_join_track_step()
- *          call drives AT MOST one RX-family call OR one TX call (it forwards
- *          to exactly one of uwb_join_step() or uwb_tracking_run_cycle(),
- *          each of which upholds that same "at most one of each" invariant
- *          per call -- see uwb_join.h / uwb_tracking.h), so the simple
- *          single-shot mock state from those suites suffices -- no RX
- *          queueing is needed.
+ *          tests/dw1000_ranging/ (UWB-231).
+ *
+ *          A single uwb_join_track_step() call drives AT MOST one RX-family
+ *          call while in the JOIN or TDOA-track phase (both of which uphold
+ *          the original "at most one of each" invariant -- see uwb_join.h /
+ *          uwb_tracking.h), but the DS_TWR-track phase's
+ *          twr_initiator_run_round() (UWB-357) makes exactly TWO TX calls
+ *          per round (TRACK_POLL, then TRACK_FINAL) and zero-to-N RX calls.
+ *          This suite's DS_TWR tests use expected_anchor_count = 0 to keep
+ *          RX out of the picture entirely (no RX-queue machinery needed
+ *          here, unlike tests/twr_initiator/'s), and dwt_starttx() below
+ *          latches SYS_STATUS_TXFRS on every successful call so the second
+ *          (FINAL) TX in a round succeeds without a test having to re-arm
+ *          sys_status by hand between the two dw1000_tx_at() calls.
  *
  * Captured/configurable state is reset by mock_deca_reset() before each test.
  * Tests pre-configure the register-read state (mock_reg_state, injected
@@ -107,7 +115,18 @@ struct mock_delayedtrxtime_state {
  * and dwt_writetxdata()'s configurable return value.
  */
 struct mock_tx_state {
-    int    writetxdata_called;
+    int    writetxdata_called;      /**< Latch: 1 if dwt_writetxdata() was
+                                          ever called (existing tests' usage;
+                                          NOT incremented). */
+    int    writetxdata_call_count;   /**< True per-call counter, incremented on
+                                          EVERY dwt_writetxdata() call --
+                                          added for UWB-363's DS_TWR dispatch
+                                          tests, which need to distinguish
+                                          "one TX" (TDOA blink / JOIN_REQUEST)
+                                          from "two TX" (a DS-TWR round: POLL
+                                          then FINAL). writetxdata_buf/len
+                                          below always reflect the MOST RECENT
+                                          call. */
     uint16 writetxdata_len;
     uint8  writetxdata_buf[MOCK_MAX_FRAME_LEN];
     uint16 writetxdata_offset;

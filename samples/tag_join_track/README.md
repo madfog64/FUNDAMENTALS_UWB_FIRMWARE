@@ -1,10 +1,23 @@
-# Join -> tracking sample (UWB-263)
+# Join -> Phase-2 mode dispatch sample (UWB-263 / UWB-363)
 
-Runs the join -> tracking orchestration seam (`drivers/dw1000/uwb_join_track.c`)
-in a `while (1)`, logging join attempts/backoff while unassigned, the adopted
-`SLOT_ASSIGNMENT` once joined, and every tracking cycle's blink outcome
-afterwards. This is the mode a tag runs from a cold start / mode entry all
-the way through Phase-2 tracking (ADR-001 §Phase 2, ADR-0039).
+Runs the join -> Phase-2 mode dispatch orchestration seam
+(`drivers/dw1000/uwb_join_track.c`) in a `while (1)`, logging join
+attempts/backoff while unassigned, the adopted `SLOT_ASSIGNMENT` once joined,
+and every subsequent cycle's outcome afterwards. This is the mode a tag runs
+from a cold start / mode entry all the way through Phase-2 tracking (ADR-001
+§Phase 2, ADR-0039, ADR-048 §1/§7).
+
+**Mode dispatch (UWB-363):** the adopted assignment's `positioning_mode`
+(ADR-048 §1) selects EXACTLY ONE Phase-2 role, never both and never a
+flashed/compile-time choice (ADR-011):
+- `tdoa` -> the existing TDoA blinker (`uwb_tracking.c`, UWB-252).
+- `ds_twr` -> the DS-TWR tracking initiator (`twr_initiator.c`, UWB-357).
+
+`contracts/uwb` v0.7 cannot yet convey `ds_twr` mode over the air (see
+`drivers/dw1000/uwb_join_codec.h`'s `uwb_positioning_mode_t` doc) — every real
+join today adopts `tdoa`, so on-hardware bring-up (below) can currently only
+exercise that branch; the `ds_twr` branch is build/ztest-verified only until
+UWB-359 (anchor-side coordinator + the real wire field) exists.
 
 ## What it does differently from `samples/tag_tracking`
 
@@ -36,17 +49,27 @@ property.
      Logs every cycle's outcome (`JOIN_REQUEST_SENT`, `JOIN_AWAIT_TIMEOUT`,
      `JOIN_BACKOFF_WAITING`, etc.) at INF level so bring-up progress is
      visible without needing DBG on the whole board.
-   - **Adoption**: on a matching `SLOT_ASSIGNMENT`, logs the adopted
-     `short_addr` / `slot_idx` / `slot_count` / `slot_duration_dtu` and
-     transitions to the track phase.
-   - **Track phase**: drives `uwb_tracking_run_cycle()` (`uwb_tracking.h`,
+   - **Adoption**: on a matching `SLOT_ASSIGNMENT`, dispatches on its
+     `positioning_mode` (see "Mode dispatch" above) — logs the adopted
+     `short_addr` / `slot_idx` / `slot_count` / `slot_duration_dtu` (`tdoa`)
+     or just `short_addr` (`ds_twr`) and transitions to the corresponding
+     track phase. An unrecognised mode is NOT adopted -- see
+     `uwb_join_track.h`'s "Unknown mode fallback".
+   - **TDoA track phase**: drives `uwb_tracking_run_cycle()` (`uwb_tracking.h`,
      UWB-252) with the adopted config — listens for the master's SYNC frame,
      updates the cycle reference, and (only if that reference is valid)
-     builds + schedules this tag's blink in its adopted TDMA slot. Per
-     ADR-0039, an already-joined tag **keeps its assignment across transient
-     SYNC loss** — the seam never falls back to the join phase on its own;
-     only a fresh boot / mode re-entry does (out of scope for this sample —
-     it always starts a fresh run in the join phase).
+     builds + schedules this tag's blink in its adopted TDMA slot.
+   - **DS-TWR track phase**: drives `twr_initiator_run_round()`
+     (`twr_initiator.h`, UWB-357) with the adopted `short_addr` and this
+     seam's own `twr_round_seq` counter — broadcasts TRACK_POLL, collects each
+     anchor's TRACK_RESPONSE, and broadcasts TRACK_FINAL every cycle. Needs no
+     inter-anchor clock sync (ADR-048 §2), so there is no cycle-reference gate
+     to consult.
+   - Per ADR-0039, an already-joined tag **keeps its assignment across
+     transient SYNC loss / a missed DS-TWR TX slot** — the seam never falls
+     back to the join phase on its own; only a fresh boot / mode re-entry does
+     (out of scope for this sample — it always starts a fresh run in the join
+     phase).
 
 The three `uwb_join_config_t` callbacks the join state machine needs
 (`eui64_get` / `rng` / `now_get`) are wired to real hardware here (see
@@ -96,7 +119,7 @@ flashed with this sample.
 2. **Power on the master/registrar.** Confirm the tag reaches `JOINED` within
    a few attempts and logs the adopted assignment:
    ```
-   [00:00:0x.xxx,000] <inf> tag_join_track_sample: cycle 12: JOINED -- adopted short_addr=0x0003 slot=2/24 slot_duration_dtu=31948800 -- entering track phase
+   [00:00:0x.xxx,000] <inf> tag_join_track_sample: cycle 12: JOINED (tdoa mode) -- adopted short_addr=0x0003 slot=2/24 slot_duration_dtu=31948800 -- entering TDoA track phase
    ```
 3. **Confirm tracking starts.** Within a few cycles of adoption, confirm the
    tag transitions to `BLINKED`:
@@ -139,5 +162,9 @@ the join → track transition using the ADOPTED config (not any
 hard-coded/injected value) for the blink's MAC src address and scheduled slot
 timing, a tag that never receives a matching assignment never entering the
 track phase (never calling the blink `dw1000_tx_at()`), a foreign-EUI64
-assignment not causing a false adopt, and the seam staying in the track phase
-across transient SYNC loss rather than re-joining.
+assignment not causing a false adopt, the seam staying in the track phase
+across transient SYNC loss rather than re-joining, and (UWB-363) the mode
+dispatch itself: the DS-TWR track phase driving `twr_initiator_run_round()`
+(TRACK_POLL + TRACK_FINAL, not a blink), the round counter incrementing every
+cycle, and a failed DS-TWR round staying in the DS-TWR track phase (mirroring
+TDoA's `NO_VALID_REF`/`MISSED_WINDOW` never falling back to the join phase).

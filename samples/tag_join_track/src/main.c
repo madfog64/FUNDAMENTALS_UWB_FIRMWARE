@@ -1,18 +1,25 @@
 /*! ----------------------------------------------------------------------------
  * @file    main.c
- * @brief   Join -> tracking sample (UWB-263)
+ * @brief   Join -> Phase-2 mode dispatch sample (UWB-263 / UWB-363)
  *
  * Runs dw1000_port_init() -> dw1000_configure() -> repeatedly calls
  * uwb_join_track_step() (drivers/dw1000/uwb_join_track.h) once per
  * superframe cycle, logging join attempts/backoff while unassigned, the
- * adopted SLOT_ASSIGNMENT once joined, and every tracking cycle's blink
- * outcome afterwards.
+ * adopted SLOT_ASSIGNMENT once joined, and every subsequent cycle's outcome
+ * (TDoA blink, or DS-TWR round -- whichever ADR-048 SS1's
+ * @c positioning_mode selected at adopt time).
  *
  * Unlike samples/tag_tracking (UWB-252), this sample injects NO slot
- * config -- self_addr / slot_idx / slot_count / slot_duration_dtu come
- * ENTIRELY from the SLOT_ASSIGNMENT this tag receives at runtime (ADR-0039).
- * If this tag never receives a matching assignment, it never leaves the join
- * phase and never transmits a blink.
+ * config -- self_addr / slot_idx / slot_count / slot_duration_dtu (TDOA) or
+ * self_addr alone (DS_TWR) come ENTIRELY from the SLOT_ASSIGNMENT this tag
+ * receives at runtime (ADR-0039), and WHICH tracking role runs is likewise
+ * decided entirely by the adopted @c positioning_mode (ADR-048 SS1), never a
+ * compile-time/Kconfig choice. If this tag never receives a matching
+ * assignment, it never leaves the join phase and never transmits a
+ * blink/POLL/FINAL. contracts/uwb v0.7 cannot yet convey ds_twr mode over the
+ * air (see drivers/dw1000/uwb_join_codec.h's uwb_positioning_mode_t doc) --
+ * every real join today adopts tdoa; the twr.* config below is exercised on
+ * real hardware only once UWB-359 lands the real wire field.
  *
  * The three injected uwb_join_config_t callbacks are wired to real hardware
  * here (deliberately NOT done by uwb_join.c itself -- see uwb_join.h's
@@ -124,6 +131,14 @@ static const char *outcome_str(uwb_join_track_outcome_t outcome)
         return "MISSED_WINDOW";
     case UWB_JOIN_TRACK_BUILD_ERROR:
         return "BUILD_ERROR";
+    case UWB_JOIN_TRACK_TWR_ROUND_OK:
+        return "TWR_ROUND_OK";
+    case UWB_JOIN_TRACK_TWR_POLL_TX_ERROR:
+        return "TWR_POLL_TX_ERROR";
+    case UWB_JOIN_TRACK_TWR_FINAL_TX_ERROR:
+        return "TWR_FINAL_TX_ERROR";
+    case UWB_JOIN_TRACK_MODE_UNKNOWN:
+        return "MODE_UNKNOWN";
     case UWB_JOIN_TRACK_INVALID_ARGS:
         return "INVALID_ARGS";
     default:
@@ -155,6 +170,19 @@ int main(void)
 
     cfg.tracking_sync_timeout_us = (uint32_t)CONFIG_TAG_JOIN_TRACK_SAMPLE_SYNC_TIMEOUT_US;
 
+    /* DS-TWR round config (UWB-363) -- only exercised if/when this tag ever
+     * adopts a ds_twr-mode SLOT_ASSIGNMENT; see this file's top-of-file
+     * comment and drivers/dw1000/Kconfig's TAG_JOIN_TRACK_SAMPLE_TWR_*
+     * help text. */
+    cfg.twr.now_get = real_now_get;
+    cfg.twr.poll_tx_margin_dtu =
+        (uint32_t)CONFIG_TAG_JOIN_TRACK_SAMPLE_TWR_POLL_TX_MARGIN_DTU;
+    cfg.twr.final_delay_dtu = (uint32_t)CONFIG_TAG_JOIN_TRACK_SAMPLE_TWR_FINAL_DELAY_DTU;
+    cfg.twr.response_timeout_us =
+        (uint32_t)CONFIG_TAG_JOIN_TRACK_SAMPLE_TWR_RESPONSE_TIMEOUT_US;
+    cfg.twr.expected_anchor_count =
+        (uint8_t)CONFIG_TAG_JOIN_TRACK_SAMPLE_TWR_EXPECTED_ANCHOR_COUNT;
+
     LOG_INF("Join+track sample starting -- capabilities=0x%02X, gate_cycles=%u, "
             "await_cycles=%u, backoff=[%u,%u], max_attempts=%u",
             cfg.join.capabilities, (unsigned)cfg.join.gate_cycles,
@@ -173,9 +201,9 @@ int main(void)
         return ret;
     }
 
-    LOG_INF("dw1000_configure() OK -- entering join phase (NO injected slot "
-            "config -- address/slot come only from the adopted "
-            "SLOT_ASSIGNMENT)");
+    LOG_INF("dw1000_configure() OK -- entering join phase (NO injected slot/"
+            "mode config -- address/slot AND Phase-2 role come only from the "
+            "adopted SLOT_ASSIGNMENT)");
 
     uwb_join_track_state_init(&state, &cfg);
 
@@ -186,12 +214,27 @@ int main(void)
         cycle++;
 
         if (outcome == UWB_JOIN_TRACK_JOINED) {
-            LOG_INF("cycle %u: JOINED -- adopted short_addr=0x%04X slot=%u/%u "
-                    "slot_duration_dtu=%u -- entering track phase",
-                    (unsigned)cycle, state.tracking_cfg.self_addr,
-                    (unsigned)state.tracking_cfg.slot_idx,
-                    (unsigned)state.tracking_cfg.slot_count,
-                    (unsigned)state.tracking_cfg.slot_duration_dtu);
+            if (state.phase == UWB_JOIN_TRACK_PHASE_TRACK_DS_TWR) {
+                LOG_INF("cycle %u: JOINED (ds_twr mode) -- adopted short_addr="
+                        "0x%04X -- entering DS-TWR track phase",
+                        (unsigned)cycle, state.self_addr);
+            } else {
+                LOG_INF("cycle %u: JOINED (tdoa mode) -- adopted short_addr="
+                        "0x%04X slot=%u/%u slot_duration_dtu=%u -- entering "
+                        "TDoA track phase",
+                        (unsigned)cycle, state.tracking_cfg.self_addr,
+                        (unsigned)state.tracking_cfg.slot_idx,
+                        (unsigned)state.tracking_cfg.slot_count,
+                        (unsigned)state.tracking_cfg.slot_duration_dtu);
+            }
+        } else if (outcome == UWB_JOIN_TRACK_MODE_UNKNOWN) {
+            /* See uwb_join_track.h's "Unknown mode fallback" -- not adopted,
+             * join state machine was reset; unreachable via a live join
+             * today (contracts/uwb v0.7 always decodes tdoa), kept here for
+             * forward compatibility once UWB-359 lands the real field. */
+            LOG_WRN("cycle %u: %s -- assignment carried an unrecognised "
+                    "positioning_mode; resumed searching",
+                    (unsigned)cycle, outcome_str(outcome));
         } else if (!was_tracking) {
             /* Still in the join phase -- log attempts/backoff at INF so
              * bring-up progress is visible without bumping the whole board
@@ -201,6 +244,9 @@ int main(void)
         } else if (outcome == UWB_JOIN_TRACK_BLINKED) {
             LOG_INF("cycle %u: blink_count=%u: %s", (unsigned)cycle,
                     (unsigned)state.tracking_state.blink_count, outcome_str(outcome));
+        } else if (outcome == UWB_JOIN_TRACK_TWR_ROUND_OK) {
+            LOG_INF("cycle %u: twr_round_seq=%u: %s", (unsigned)cycle,
+                    (unsigned)state.twr_round_seq, outcome_str(outcome));
         } else {
             LOG_WRN("cycle %u: %s", (unsigned)cycle, outcome_str(outcome));
         }
