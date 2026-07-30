@@ -15,17 +15,30 @@ cmake_minimum_required(VERSION 3.20.0)
 #   deca_driver/            vendored Decawave register/device API
 #   port/deca_port.c         Zephyr SPI + GPIO port (strong defs)
 #   dw1000_config.c          PHY bring-up + antenna-delay set/get (CONFIG applies this)
-#   dw1000_ranging.c         RX-with-timestamp + scheduled TX primitives
-#                            (not called yet -- UWB-369/370 wire the
-#                            responder/passive-RX exchanges on top of this)
+#   dw1000_ranging.c         RX-with-timestamp + scheduled TX primitives --
+#                            used directly by ds_twr_coordinator.c (UWB-370)
+#                            below; the responder/passive-RX exchanges on top
+#                            of this are UWB-369/the TDoA follow-on.
 #   uwb_twr_codec.c          uwb_ts_write40()/uwb_ts_read40() -- reused by
-#                            anchor_link_codec.c for REPORT_TDOA's rx_ts field
+#                            anchor_link_codec.c for REPORT_TDOA's rx_ts field,
+#                            and by ds_twr_coordinator.c (UWB-370) for the
+#                            schedule beacon's master_tx_ts field
 #   uwb_slot_timing.c        TDMA slot-timing computation (not called yet --
 #                            interprets CONFIG's slot_idx/slot_count/
 #                            slot_duration_us/guard_time_us once ranging lands)
+#   ds_twr_response_slot_map.h  DS-TWR response sub-slot map (UWB-370, ported
+#                            from FUNDAMENTALS_ANCHOR's UWB-359) -- header-only,
+#                            no source file to compile; consumed by the
+#                            (future, UWB-369) responder as well as
+#                            ds_twr_round_schedule.h below.
+#   ds_twr_round_schedule.c  DS-TWR coordinator-side tag-round / superframe
+#                            layout (UWB-370, ported from UWB-359) -- pure
+#                            math, no radio calls; not yet wired to a live
+#                            CONFIG-driven schedule (see its header doc).
 # twr_responder.c / twr_initiator.c / uwb_sync.c / uwb_join*.c / uwb_track*.c
 # / uwb_tracking.c / uwb_standby.c are tag-role or DS-TWR-exchange modules,
-# deliberately NOT compiled here -- out of this ticket's scope (UWB-369/370).
+# deliberately NOT compiled here -- out of this ticket's scope (UWB-369, the
+# TDoA passive-RX path, and the mode-switch hub of UWB-373).
 
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(anchor_firmware VERSION 0.1.0)
@@ -44,6 +57,7 @@ target_sources(app PRIVATE
     src/main.c
     src/anchor_link_codec.c
     src/anchor_link_uart.c
+    src/ds_twr_coordinator.c
     ${DW1000_DIR}/deca_driver/deca_device.c
     ${DW1000_DIR}/deca_driver/deca_params_init.c
     ${DW1000_DIR}/port/deca_port.c   # strong SPI/GPIO port defs (no stub needed)
@@ -51,6 +65,7 @@ target_sources(app PRIVATE
     ${DW1000_DIR}/dw1000_ranging.c
     ${DW1000_DIR}/uwb_twr_codec.c
     ${DW1000_DIR}/uwb_slot_timing.c
+    ${DW1000_DIR}/ds_twr_round_schedule.c
 )
 
 target_include_directories(app PRIVATE

@@ -23,3 +23,53 @@ config ANCHOR_LINK_HEARTBEAT_INTERVAL_MS
 	  stalled/crashed/misconfigured nRF without waiting for a range
 	  report to go missing (contracts/anchor-link/anchor_link.h's STATUS
 	  payload doc comment).
+
+# ---------------------------------------------------------------------------
+# DS-TWR coordinator schedule beacon -- consumed by src/main.c and
+# src/ds_twr_coordinator.c (UWB-370, ADR-048 Sec2/Sec7). Only meaningful when
+# this anchor's CONFIG selects positioning_mode=DS_TWR and role=COORDINATOR.
+# ---------------------------------------------------------------------------
+
+config UWB_DS_TWR_COORDINATOR_PERIOD_DTU
+	int "DS-TWR coordinator: schedule-beacon TX scheduling look-ahead margin (DW1000 time units, DTU)"
+	default 127795200
+	range 0 2000000000
+	help
+	  Look-ahead margin (see ds_twr_coordinator.h's "period_dtu is a
+	  look-ahead margin" section) passed as
+	  ds_twr_coordinator_config_t::period_dtu: how far ahead of "now"
+	  (coord->config.now_get()) each schedule-beacon delayed TX is
+	  scheduled. NOT (yet) the real DS-TWR superframe duration -- see
+	  ds_twr_round_schedule.h for the pure-math module that would derive
+	  that once CONFIG carries its inputs (tag_slot_count, poll/final
+	  airtime, guard); wiring the two together is future work, not this
+	  ticket.
+
+	  Units: DW1000 time units (DTU). 1 DTU = 1 / (128 x 499.2 MHz)
+	  ~= 15.65 ps. There are exactly 63,897,600 DTU per millisecond.
+
+	  Default 127,795,200 DTU ~= 2 ms: matches
+	  CONFIG_UWB_TWR_RESP_REPLY_DELAY_DTU's magnitude and rationale --
+	  long enough for this firmware to read "now", compute the delayed
+	  TX time, and hand it to dwt_setdelayedtrxtime() before the
+	  scheduled instant arrives, without wasting airtime budget. Not yet
+	  empirically tuned on real hardware.
+
+config UWB_DS_TWR_COORDINATOR_BEACON_INTERVAL_MS
+	int "DS-TWR coordinator: main-loop cadence for emitting the schedule beacon (ms)"
+	default 50
+	range 1 3600000
+	help
+	  How often src/main.c's main loop calls ds_twr_coordinator_transmit()
+	  when this anchor is configured as the DS-TWR coordinator
+	  (CONFIG positioning_mode=DS_TWR, role=COORDINATOR) -- the
+	  wall-clock (k_uptime_get()-based) equivalent of "the superframe
+	  cadence" this beacon is broadcast at (ADR-048 Sec2/Sec7).
+
+	  Default 50 ms (~20 Hz): a placeholder empirical cadence, not yet
+	  derived from a real installation's DS-TWR round schedule
+	  (ds_twr_round_schedule.h's superframe_duration_dtu, which CONFIG
+	  does not yet carry enough fields to construct -- see that header's
+	  "not yet wired" note and ds_twr_coordinator.h's "period_dtu"
+	  section). Tune empirically once real DS-TWR tracking round timing
+	  (UWB-369, UWB-373) is measured on hardware.
