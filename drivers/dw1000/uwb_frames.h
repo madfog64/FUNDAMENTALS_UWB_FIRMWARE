@@ -43,8 +43,8 @@ extern "C" {
  * contracts/uwb/README.md §Version pinning).
  * ========================================================================= */
 #define UWB_PROTOCOL_VERSION_MAJOR  0
-#define UWB_PROTOCOL_VERSION_MINOR  6
-#define UWB_PROTOCOL_VERSION        "0.6"
+#define UWB_PROTOCOL_VERSION_MINOR  7
+#define UWB_PROTOCOL_VERSION        "0.7"
 
 /* =========================================================================
  * IEEE 802.15.4-2011 MAC header
@@ -117,6 +117,14 @@ extern "C" {
 #define UWB_OFF_FRAME_TYPE    9u   /* 1 byte  — first application-layer byte */
 #define UWB_OFF_PAYLOAD      10u   /* N bytes — frame-type specific */
 
+/* Maximum standard IEEE 802.15.4 PSDU (PHY payload, EXCLUDES the 2-byte
+ * hardware FCS the DW1000 appends on TX / strips on RX): aMaxPHYPacketSize
+ * (127 bytes, includes FCS) minus the 2-byte FCS = 125 bytes.  phy_config.h
+ * pins UWB_PHY_PHR_MODE = DWT_PHRMODE_STD (standard PHR); extended-frame PHR
+ * mode (up to 1023 bytes) is not used in this protocol, so every frame —
+ * including the variable-length TRACK_FINAL below — must fit this bound. */
+#define UWB_MAX_STD_PSDU_SIZE 125u
+
 /*
  * uwb_mac_hdr_t
  *
@@ -155,9 +163,10 @@ typedef struct {
  *
  * ID ranges:
  *   0x01–0x0F  Superframe control (sync, future masters)
- *   0x10–0x1F  DS-TWR calibration exchange
+ *   0x10–0x1F  DS-TWR calibration exchange (Phase-1 anchor↔anchor / ref-tag)
  *   0x20–0x2F  Registration and slot management
- *   0x30–0xFF  Reserved for future use
+ *   0x30–0x3F  DS-TWR tracking exchange (Phase-2 alternative to TDoA, ADR-048)
+ *   0x40–0xFF  Reserved for future use
  *
  * Payloads for each frame type are defined in per-frame header files
  * (dependent subissues UWB-113, UWB-114, …).
@@ -205,6 +214,31 @@ typedef enum {
     /** SLOT_ASSIGNMENT — Master assigns a short address and TDMA slot to a tag
      *  in response to a JOIN_REQUEST. */
     UWB_FRAME_TYPE_SLOT_ASSIGNMENT  = 0x21u,
+
+    /*
+     * DS-TWR tracking exchange (0x30–0x3F, ADR-048)
+     * Double-sided TWR used as a selectable Phase-2 TRACKING mode (per-
+     * installation, ADR-048) alongside TDoA (SYNC/TAG_BLINK above).
+     * Tag-initiated, one-to-many: the tag broadcasts POLL, every anchor in
+     * range answers with a scheduled RESPONSE in its own sub-slot, and the
+     * tag closes with a broadcast FINAL carrying its own two timestamps and
+     * the list of per-anchor RESPONSE-RX timestamps it heard.  DISTINCT from
+     * the unicast Phase-1 calibration TWR frames above (0x10–0x12), which
+     * remain anchor↔anchor / anchor↔reference-tag only and are unchanged.
+     */
+
+    /** TRACK_POLL — DS-TWR tracking Poll (tag → all anchors, broadcast). */
+    UWB_FRAME_TYPE_TRACK_POLL       = 0x30u,
+
+    /** TRACK_RESPONSE — DS-TWR tracking Response (anchor → tag, unicast,
+     *  scheduled in the anchor's assigned response sub-slot). */
+    UWB_FRAME_TYPE_TRACK_RESPONSE   = 0x31u,
+
+    /** TRACK_FINAL — DS-TWR tracking Final (tag → all anchors, broadcast).
+     *  The system's first VARIABLE-LENGTH frame — carries a per-anchor
+     *  (anchor_addr, resp_rx_ts) response list, up to
+     *  UWB_TRACK_FINAL_MAX_RESPONSES entries. */
+    UWB_FRAME_TYPE_TRACK_FINAL      = 0x32u,
 
 } uwb_frame_type_t;
 
@@ -910,6 +944,575 @@ UWB_STATIC_ASSERT(
     UWB_OFF_TWR_FINAL_FINAL_TX_TS == (offsetof(uwb_twr_final_frame_t, payload) +
                                        offsetof(uwb_twr_final_payload_t, final_tx_ts)),
     "UWB_OFF_TWR_FINAL_FINAL_TX_TS must equal the absolute byte offset of final_tx_ts");
+
+/* =========================================================================
+ * DS-TWR tracking frames — UWB_FRAME_TYPE_TRACK_POLL (0x30),
+ *                           UWB_FRAME_TYPE_TRACK_RESPONSE (0x31),
+ *                           UWB_FRAME_TYPE_TRACK_FINAL (0x32)
+ *
+ * Double-sided two-way ranging used as a selectable Phase-2 TRACKING mode
+ * (ADR-048, `installation.positioning_mode = ds_twr`) — an alternative to
+ * the TDoA superframe (SYNC / TAG_BLINK above) for installations where
+ * sub-nanosecond inter-anchor clock sync (ADR-003) is impractical (e.g. a
+ * small bring-up space) or a clock-sync-free production mode is preferred.
+ * DISTINCT from the unicast Phase-1 calibration TWR frames above
+ * (UWB_FRAME_TYPE_TWR_POLL/RESPONSE/FINAL, 0x10–0x12), which remain
+ * anchor↔anchor / anchor↔reference-tag only and are UNCHANGED by this
+ * family.
+ *
+ * ─── Tag-initiated, one-to-many ──────────────────────────────────────────
+ *
+ * Unlike the calibration exchange (one initiator, one responder), a tracking
+ * round has ONE tag (initiator) and N anchors (responders) that all hear the
+ * same broadcast POLL and FINAL.  Each anchor answers in its own scheduled
+ * response sub-slot (no collisions) and independently computes its own
+ * range to the tag from the standard DS-TWR formula — one round yields N
+ * ranges from only `2 + N` frames, instead of `3 × N` frames for N separate
+ * unicast exchanges.  This mirrors the TDoA superframe: a tag's assigned
+ * slot becomes a longer ranging round instead of a single blink, reusing
+ * the join / slot-assignment machinery (ADR-039) and the superframe
+ * scheduler.
+ *
+ * ─── Exchange flow ────────────────────────────────────────────────────────
+ *
+ *   Tag (initiator)                        Anchor i (responder, scheduled)
+ *   ───────────────                        ────────────────────────────────
+ *   TX POLL (broadcast) ── T1 ───────────► RX POLL → anchor i timestamps T2_i
+ *                                           TX RESPONSE_i (unicast, in anchor
+ *                                           i's response sub-slot) ── T3_i
+ *   RX RESPONSE_i ── T4_i ◄──────────────── [RESPONSE_i payload carries
+ *                                            T2_i, T3_i, resp_slot_idx]
+ *   TX FINAL (broadcast) ── T5 ──────────► RX FINAL → anchor i timestamps
+ *   [FINAL payload carries T1, T5, and the                    T6_i (local)
+ *    list of (anchor_addr, T4_i) pairs the
+ *    tag heard responses from]
+ *
+ * After FINAL, each anchor i independently holds all six timestamps it
+ * needs to range itself against the tag:
+ *
+ *   T1 = poll_tx_ts   (FINAL payload, shared by every anchor) — tag's own
+ *                       DW1000 TX timestamp of the POLL
+ *   T2 = poll_rx_ts   (measured locally by anchor i) — anchor i's own
+ *                       DW1000 RX timestamp of the POLL
+ *   T3 = resp_tx_ts   (measured locally by anchor i, also sent in
+ *                       RESPONSE_i) — anchor i's own scheduled DW1000 TX
+ *                       timestamp of its RESPONSE
+ *   T4 = resp_rx_ts   (FINAL payload; anchor i extracts the entry whose
+ *                       anchor_addr matches its own short address) — tag's
+ *                       DW1000 RX timestamp of RESPONSE_i
+ *   T5 = final_tx_ts  (FINAL payload, shared by every anchor) — tag's own
+ *                       scheduled DW1000 TX timestamp of the FINAL
+ *   T6 = final_rx_ts  (measured locally by anchor i) — anchor i's own
+ *                       DW1000 RX timestamp of the FINAL
+ *
+ * This is EXACTLY the same six-timestamp shape as the calibration exchange
+ * above (the tag plays the initiator role; each anchor independently plays
+ * the responder role) — the existing DS-TWR range formula is unchanged:
+ *
+ *   T_round1 = T4 − T1     T_reply1 = T3 − T2
+ *   T_round2 = T6 − T3     T_reply2 = T5 − T4
+ *
+ *   ToF = (T_round1 × T_round2 − T_reply1 × T_reply2)
+ *         / (T_round1 + T_round2 + T_reply1 + T_reply2)
+ *
+ *   distance [m] = ToF × (c / f_dw1000) ≈ ToF × 0.004691763 m/tick
+ *
+ * See "DS-TWR calibration frames" above for the full formula derivation,
+ * units, and antenna-delay note — they apply verbatim here.  T1 and T5 are
+ * identical inputs to every anchor's computation (one tag TX each); T2, T3,
+ * T4, T6 are anchor-specific.
+ *
+ * ─── Hub solve (ADR-027, ADR-048) ─────────────────────────────────────────
+ *
+ * Per ADR-027's "dumb tag / edge solve" topology, tags never compute their
+ * own position.  Each anchor forwards its computed tag↔anchor range to the
+ * main-anchor hub over the local network (the same path TDoA per-blink
+ * timestamps use today).  The hub runs range-multilateration (`twr_solve()`,
+ * ADR-048 §4) across all reported ranges for the round and publishes the
+ * solved position.  The MQTT range-report schema that carries these
+ * per-anchor ranges to the hub is defined separately in `contracts/mqtt/`
+ * (out of scope for this header).
+ *
+ * ─── Coordinator, not clock master ────────────────────────────────────────
+ *
+ * A coordinator anchor still broadcasts a cycle-start / schedule beacon to
+ * delimit the superframe and trigger each tag's ranging round in its
+ * assigned slot — the existing UWB_FRAME_TYPE_SYNC frame is reused as a
+ * plain schedule beacon in `ds_twr` mode (its clock-sync fields are simply
+ * ignored).  No ADR-003 offset/drift discipline or master→slave propagation
+ * delay is needed for this frame family.
+ * ========================================================================= */
+
+/* Shared offset: round_seq appears at byte 10 in all three tracking frames */
+#define UWB_OFF_TRACK_ROUND_SEQ           10u  /* 2 bytes, LE uint16              */
+
+/* RESPONSE frame — payload field offsets (absolute from frame buffer start) */
+#define UWB_OFF_TRACK_RESP_ROUND_SEQ      10u  /* 2 bytes, LE uint16               */
+#define UWB_OFF_TRACK_RESP_POLL_RX_TS     12u  /* 5 bytes, LE uint40 — T2          */
+#define UWB_OFF_TRACK_RESP_RESP_TX_TS     17u  /* 5 bytes, LE uint40 — T3 (sched.) */
+#define UWB_OFF_TRACK_RESP_SLOT_IDX       22u  /* 1 byte  — response sub-slot idx  */
+
+/* FINAL frame — fixed-portion payload field offsets (absolute from frame
+ * buffer start).  The variable-length response list starts at
+ * UWB_OFF_TRACK_FINAL_RESPONSES — see the FINAL frame section below. */
+#define UWB_OFF_TRACK_FINAL_ROUND_SEQ       10u  /* 2 bytes, LE uint16               */
+#define UWB_OFF_TRACK_FINAL_POLL_TX_TS      12u  /* 5 bytes, LE uint40 — T1          */
+#define UWB_OFF_TRACK_FINAL_FINAL_TX_TS     17u  /* 5 bytes, LE uint40 — T5 (sched.) */
+#define UWB_OFF_TRACK_FINAL_RESPONSE_COUNT  22u  /* 1 byte  — N, entries that follow */
+#define UWB_OFF_TRACK_FINAL_RESPONSES       23u  /* start of the response[] list     */
+
+/* Per-entry layout within the FINAL response[] list (relative to entry start) */
+#define UWB_OFF_TRACK_FINAL_ENTRY_ANCHOR_ADDR  0u  /* 2 bytes, LE uint16      */
+#define UWB_OFF_TRACK_FINAL_ENTRY_RESP_RX_TS   2u  /* 5 bytes, LE uint40 — T4 */
+
+/* Total PSDU sizes (no FCS; DW1000 appends 2 bytes in hardware) */
+#define UWB_TRACK_POLL_FRAME_SIZE          12u
+#define UWB_TRACK_RESPONSE_FRAME_SIZE      23u
+
+/* Maximum number of per-anchor (anchor_addr, resp_rx_ts) entries a
+ * TRACK_FINAL frame can carry.  Bounded so the maximum-size frame still fits
+ * the standard IEEE 802.15.4 PSDU (UWB_MAX_STD_PSDU_SIZE, 125 bytes):
+ *   UWB_TRACK_FINAL_FIXED_SIZE (23) + 14 × UWB_TRACK_FINAL_RESPONSE_SIZE (7)
+ *     = 23 + 98 = 121 <= 125
+ * 14 responses comfortably covers the ADR-048 §Consequences airtime
+ * analysis (6–9 anchors typical, worked example up to 9) with headroom for
+ * growth.  Raise only with a version bump and a re-check of the
+ * UWB_STATIC_ASSERT bound below. */
+#define UWB_TRACK_FINAL_MAX_RESPONSES      14u
+
+/* Fixed (non-list) portion size and per-entry size of TRACK_FINAL */
+#define UWB_TRACK_FINAL_FIXED_SIZE         23u  /* hdr(10) + round_seq(2) +
+                                                    poll_tx_ts(5) + final_tx_ts(5) +
+                                                    response_count(1)               */
+#define UWB_TRACK_FINAL_RESPONSE_SIZE       7u  /* bytes per (anchor_addr, T4) entry */
+
+/* Actual on-air PSDU size for a given response count N
+ * (0 <= N <= UWB_TRACK_FINAL_MAX_RESPONSES).  Only the first N entries of
+ * the responses[] array in uwb_track_final_payload_t are ever transmitted —
+ * the struct itself is a fixed maximum-size staging buffer (see the FINAL
+ * frame section below), not the wire size. */
+#define UWB_TRACK_FINAL_FRAME_SIZE(n)      (UWB_TRACK_FINAL_FIXED_SIZE + \
+                                             ((uint32_t)(n)) * UWB_TRACK_FINAL_RESPONSE_SIZE)
+
+/* Maximum possible on-air PSDU size, at N = UWB_TRACK_FINAL_MAX_RESPONSES */
+#define UWB_TRACK_FINAL_MAX_FRAME_SIZE \
+    UWB_TRACK_FINAL_FRAME_SIZE(UWB_TRACK_FINAL_MAX_RESPONSES)
+
+/* -------------------------------------------------------------------------
+ * TRACK_POLL frame payload — bytes [10..11], 2 bytes
+ *
+ * Broadcast by the tag to open a tracking ranging round.  Carries only a
+ * round sequence counter to correlate the round's POLL / RESPONSE / FINAL
+ * frames; no timestamps are embedded (T1 is read from the DW1000
+ * TX_TIMESTAMP register after TX and embedded later in TRACK_FINAL).
+ *
+ * MAC addressing (broadcast — every anchor in range is a responder):
+ *   dest_addr = UWB_ADDR_BROADCAST (0xFFFF)
+ *   src_addr  = tag's 16-bit short address
+ *
+ * Byte layout (absolute offsets):
+ *
+ *   Offset  Width  Field            Notes
+ *   ------  -----  ---------------  ----------------------------------------
+ *      0      2    Frame Control    0x8841 LE
+ *      2      1    Sequence Number  Per-device MAC counter, wraps 0x00→0xFF
+ *      3      2    PAN ID           0x5EEA LE
+ *      5      2    Destination Addr 0xFFFF (UWB_ADDR_BROADCAST)
+ *      7      2    Source Address   Tag's 16-bit short address, LE
+ *      9      1    Frame Type       0x30 (UWB_FRAME_TYPE_TRACK_POLL)
+ *     10      2    Round Seq        Per-tag uint16 counter, LE; ties this
+ *                                   round's POLL / RESPONSE / FINAL together
+ *   ------  -----
+ *     12         Total PSDU (UWB_TRACK_POLL_FRAME_SIZE)
+ * ------------------------------------------------------------------------- */
+
+/*
+ * uwb_track_poll_payload_t — DS-TWR tracking Poll payload (2 bytes)
+ *
+ * All fields are uint8_t[] — no compiler padding, no __attribute__((packed)).
+ */
+typedef struct {
+    uint8_t round_seq[2]; /* Per-tag uint16 ranging-round counter, LE.
+                              Incremented for each new tracking round.  Every
+                              responding anchor echoes this value back in its
+                              RESPONSE so the tag (and, transitively, the
+                              hub) can correlate all frames belonging to the
+                              same round.  Range 0x0000–0xFFFF; wraps freely. */
+} uwb_track_poll_payload_t;
+
+/*
+ * uwb_track_poll_frame_t — complete DS-TWR tracking Poll frame (12 bytes PSDU)
+ *
+ * Usage (tag / transmitter side):
+ *   1. Fill hdr (frame_type = UWB_FRAME_TYPE_TRACK_POLL,
+ *      dest_addr = UWB_ADDR_BROADCAST, src_addr = own short address).
+ *   2. Set payload.round_seq.
+ *   3. Transmit; read T1 from DW1000 TX_TIMESTAMP register.
+ *   4. Store T1 for later embedding in TRACK_FINAL.
+ */
+typedef struct {
+    uwb_app_hdr_t              hdr;     /* Bytes  0–9:  MAC header + frame-type 0x30 */
+    uwb_track_poll_payload_t   payload; /* Bytes 10–11: round_seq                    */
+} uwb_track_poll_frame_t;
+
+/* -------------------------------------------------------------------------
+ * TRACK_RESPONSE frame payload — bytes [10..22], 13 bytes
+ *
+ * Sent by each responding anchor, unicast back to the tag, scheduled in
+ * that anchor's assigned response sub-slot within the round (no collisions
+ * between anchors — each has a distinct, provisioned sub-slot offset from
+ * the POLL, analogous to a tag's TDMA slot in the TDoA superframe).
+ *
+ * resp_slot_idx identifies WHICH response sub-slot this RESPONSE was sent
+ * in, independent of the anchor's short address — it lets the tag (and,
+ * downstream, the hub / recalculation tooling) verify the round's
+ * scheduling and diagnose a missing or out-of-order response without a
+ * separate slot-to-anchor lookup.
+ *
+ * T3 (resp_tx_ts) is the *scheduled* TX timestamp of this RESPONSE, written
+ * into the payload before transmission (T3 = T2 + reply_delay_dtu); the
+ * DW1000 guarantees the scheduled and actual TX times are identical.
+ *
+ * MAC addressing (unicast):
+ *   dest_addr = tag's 16-bit short address
+ *   src_addr  = responding anchor's 16-bit short address
+ *
+ * Byte layout (absolute offsets):
+ *
+ *   Offset  Width  Field            Notes
+ *   ------  -----  ---------------  ----------------------------------------
+ *      0      2    Frame Control    0x8841 LE
+ *      2      1    Sequence Number  Per-device MAC counter, wraps 0x00→0xFF
+ *      3      2    PAN ID           0x5EEA LE
+ *      5      2    Destination Addr Tag's 16-bit short address, LE
+ *      7      2    Source Address   Responding anchor's short address, LE
+ *      9      1    Frame Type       0x31 (UWB_FRAME_TYPE_TRACK_RESPONSE)
+ *     10      2    Round Seq        Copied from TRACK_POLL's round_seq, LE
+ *     12      5    poll_rx_ts (T2)  Anchor's DW1000 RX timestamp of the
+ *                                   POLL, 40-bit LE
+ *     17      5    resp_tx_ts (T3)  Anchor's DW1000 scheduled TX timestamp
+ *                                   of this RESPONSE, 40-bit LE
+ *     22      1    Resp Slot Idx    This anchor's response sub-slot index
+ *                                   within the round, 0-based
+ *   ------  -----
+ *     23         Total PSDU (UWB_TRACK_RESPONSE_FRAME_SIZE)
+ * ------------------------------------------------------------------------- */
+
+/*
+ * uwb_track_resp_payload_t — DS-TWR tracking Response payload (13 bytes)
+ *
+ * All fields are uint8_t[] / uint8_t — no compiler padding, no
+ * __attribute__((packed)).
+ */
+typedef struct {
+    uint8_t round_seq[2];   /* Copied from the POLL frame's round_seq, LE.
+                                Lets the tag match this RESPONSE to the
+                                correct pending round.                        */
+    uint8_t poll_rx_ts[5];  /* Anchor's DW1000 RX timestamp of the POLL (T2),
+                                40-bit, little-endian.  Read from DW1000
+                                RXTIMESTAMP register.                         */
+    uint8_t resp_tx_ts[5];  /* Anchor's DW1000 scheduled TX timestamp of this
+                                RESPONSE (T3), 40-bit, little-endian.  Written
+                                into payload before TX; equals the actual TX
+                                time (DW1000 deterministic scheduling).       */
+    uint8_t resp_slot_idx;  /* This anchor's response sub-slot index within
+                                the round, 0-based.  Statically provisioned
+                                per anchor (installation config); lets the
+                                tag/hub verify scheduling and correlate a
+                                response with its expected sub-slot without a
+                                separate anchor-address→slot lookup.          */
+} uwb_track_resp_payload_t;
+
+/*
+ * uwb_track_resp_frame_t — complete DS-TWR tracking Response frame (23 bytes PSDU)
+ *
+ * Usage (anchor / transmitter side):
+ *   1. Receive POLL; read T2 from DW1000 RXTIMESTAMP.
+ *   2. Compute T3 = T2 + reply_delay_dtu.
+ *   3. Fill hdr (frame_type = UWB_FRAME_TYPE_TRACK_RESPONSE, dest = tag's
+ *      short address, src = own short address).
+ *   4. Set payload fields (round_seq, T2, T3, resp_slot_idx); schedule TX at T3.
+ */
+typedef struct {
+    uwb_app_hdr_t              hdr;     /* Bytes  0–9:  MAC header + frame-type 0x31 */
+    uwb_track_resp_payload_t   payload; /* Bytes 10–22: round_seq, T2, T3, slot idx  */
+} uwb_track_resp_frame_t;
+
+/* -------------------------------------------------------------------------
+ * TRACK_FINAL frame payload — bytes [10..(22 + 7×response_count)]
+ *
+ * The system's FIRST VARIABLE-LENGTH frame.  Broadcast by the tag to close
+ * a tracking round.  Carries the tag's own two remaining timestamps (T1,
+ * T5) plus the list of (anchor_addr, resp_rx_ts=T4) pairs for every
+ * RESPONSE the tag actually heard (a tag may hear fewer than N anchors if
+ * some responses collide or are missed — the list contains only the
+ * anchors the tag actually received a RESPONSE from).
+ *
+ * Encoding convention (variable-length list, no flexible array member):
+ *   - `response_count` (byte 22) gives the number of valid entries, N,
+ *     0 <= N <= UWB_TRACK_FINAL_MAX_RESPONSES (see UWB_STATIC_ASSERT below).
+ *   - The `uwb_track_final_payload_t` C struct below is a FIXED
+ *     maximum-size buffer (`responses[UWB_TRACK_FINAL_MAX_RESPONSES]`) used
+ *     for local staging / encoding / decoding — no flexible array member is
+ *     used, for full C/C++ compatibility and no dynamic allocation.
+ *   - The ACTUAL number of bytes placed on the air is
+ *     `UWB_TRACK_FINAL_FRAME_SIZE(response_count)`, i.e. only the first
+ *     `response_count` entries of `responses[]` are transmitted; the
+ *     remainder of the struct is never sent and its contents are undefined
+ *     on the wire.  TX/RX code must slice the buffer at
+ *     `UWB_TRACK_FINAL_FRAME_SIZE(response_count)`, not
+ *     `sizeof(uwb_track_final_frame_t)`.
+ *
+ * T5 (final_tx_ts) is the *scheduled* TX timestamp of this FINAL frame,
+ * written into the payload before transmission, exactly as T3 is in
+ * RESPONSE.  T1 (poll_tx_ts) is read from the DW1000 TX_TIMESTAMP register
+ * after the POLL was transmitted and stored locally by the tag until FINAL.
+ *
+ * MAC addressing (broadcast):
+ *   dest_addr = UWB_ADDR_BROADCAST (0xFFFF)
+ *   src_addr  = tag's 16-bit short address
+ *
+ * Byte layout (absolute offsets, fixed portion):
+ *
+ *   Offset  Width  Field            Notes
+ *   ------  -----  ---------------  ----------------------------------------
+ *      0      2    Frame Control    0x8841 LE
+ *      2      1    Sequence Number  Per-device MAC counter, wraps 0x00→0xFF
+ *      3      2    PAN ID           0x5EEA LE
+ *      5      2    Destination Addr 0xFFFF (UWB_ADDR_BROADCAST)
+ *      7      2    Source Address   Tag's 16-bit short address, LE
+ *      9      1    Frame Type       0x32 (UWB_FRAME_TYPE_TRACK_FINAL)
+ *     10      2    Round Seq        Matches TRACK_POLL's round_seq, LE
+ *     12      5    poll_tx_ts (T1)  Tag's DW1000 TX timestamp of the POLL,
+ *                                   40-bit LE
+ *     17      5    final_tx_ts (T5) Tag's DW1000 scheduled TX timestamp of
+ *                                   this FINAL, 40-bit LE
+ *     22      1    Response Count   N, number of entries in the list below;
+ *                                   0 <= N <= UWB_TRACK_FINAL_MAX_RESPONSES
+ *     23    7×N    Response List    N × (anchor_addr, resp_rx_ts) entries,
+ *                                   see per-entry layout below
+ *   ------  -----
+ *  23+7×N        Total on-air PSDU (UWB_TRACK_FINAL_FRAME_SIZE(N))
+ *
+ * Per-entry layout (7 bytes, offset relative to the start of one entry):
+ *
+ *   Offset  Width  Field            Notes
+ *   ------  -----  ---------------  ----------------------------------------
+ *      0      2    Anchor Address   Responding anchor's 16-bit short
+ *                                   address, LE — identifies WHICH anchor
+ *                                   this resp_rx_ts belongs to; each anchor
+ *                                   extracts the entry matching its own
+ *                                   short address to recover its own T4
+ *      2      5    resp_rx_ts (T4)  Tag's DW1000 RX timestamp of that
+ *                                   anchor's RESPONSE, 40-bit LE
+ *
+ * After receiving FINAL, anchor i locates the entry with anchor_addr equal
+ * to its own short address to recover T4_i, combines it with T1, T5 (above,
+ * shared by every anchor) and its own locally-held T2_i, T3_i, T6_i, and
+ * applies the DS-TWR formula documented in the family overview above to
+ * compute its independent range to the tag.  If an anchor's address is not
+ * present in the list, the tag did not successfully receive that anchor's
+ * RESPONSE and that anchor cannot range this round.
+ * ------------------------------------------------------------------------- */
+
+/*
+ * uwb_track_final_response_t — one (anchor_addr, resp_rx_ts) entry (7 bytes)
+ *
+ * All fields are uint8_t[] — no compiler padding, no __attribute__((packed)).
+ */
+typedef struct {
+    uint8_t anchor_addr[2]; /* Responding anchor's 16-bit short address, LE.
+                                Identifies which anchor this entry's T4
+                                belongs to.                                   */
+    uint8_t resp_rx_ts[5];  /* Tag's DW1000 RX timestamp of that anchor's
+                                RESPONSE (T4), 40-bit, little-endian.         */
+} uwb_track_final_response_t;
+
+/*
+ * uwb_track_final_payload_t — DS-TWR tracking Final payload
+ *
+ * Fixed maximum-size C representation (see "Encoding convention" above).
+ * All fields are uint8_t / uint8_t[] / a nested all-uint8_t struct array —
+ * no compiler padding is possible and no __attribute__((packed)) is needed
+ * or used.
+ */
+typedef struct {
+    uint8_t                     round_seq[2];   /* Matches POLL's round_seq, LE. */
+    uint8_t                     poll_tx_ts[5];  /* T1, 40-bit LE.                */
+    uint8_t                     final_tx_ts[5]; /* T5, 40-bit LE.                */
+    uint8_t                     response_count; /* N, 0..UWB_TRACK_FINAL_MAX_RESPONSES. */
+    uwb_track_final_response_t  responses[UWB_TRACK_FINAL_MAX_RESPONSES];
+                                 /* Fixed maximum-size staging buffer; only the
+                                    first response_count entries are ever
+                                    transmitted (see encoding convention
+                                    above) — NOT a flexible array member.      */
+} uwb_track_final_payload_t;
+
+/*
+ * uwb_track_final_frame_t — DS-TWR tracking Final frame, maximum-size C
+ * representation (sizeof == UWB_TRACK_FINAL_MAX_FRAME_SIZE bytes).  The
+ * ACTUAL on-air frame for a given response_count N is only the first
+ * UWB_TRACK_FINAL_FRAME_SIZE(N) bytes of this struct — see the encoding
+ * convention above.
+ *
+ * Usage (tag / transmitter side):
+ *   1. Receive each RESPONSE_i heard; read T4_i from DW1000 RXTIMESTAMP;
+ *      append (anchor_addr_i, T4_i) to payload.responses[] and increment
+ *      payload.response_count (capped at UWB_TRACK_FINAL_MAX_RESPONSES).
+ *   2. Compute T5 = T4_last + reply_delay_dtu (or another provisioned rule).
+ *   3. Fill hdr (frame_type = UWB_FRAME_TYPE_TRACK_FINAL,
+ *      dest_addr = UWB_ADDR_BROADCAST, src_addr = own short address).
+ *   4. Set payload.round_seq, payload.poll_tx_ts (T1, stored from POLL TX),
+ *      payload.final_tx_ts (T5).
+ *   5. Schedule TX at T5, transmitting only the first
+ *      UWB_TRACK_FINAL_FRAME_SIZE(payload.response_count) bytes of the frame.
+ *
+ * Usage (anchor / receiver side):
+ *   1. Read the received length; verify it equals
+ *      UWB_TRACK_FINAL_FRAME_SIZE(response_count) for the response_count
+ *      byte actually received (at UWB_OFF_TRACK_FINAL_RESPONSE_COUNT).
+ *   2. Verify hdr.frame_type == UWB_FRAME_TYPE_TRACK_FINAL.
+ *   3. Read T6 from DW1000 RXTIMESTAMP (this anchor's own local receipt).
+ *   4. Extract T1, T5 from the fixed portion of the payload.
+ *   5. Scan the received response[] entries for one whose anchor_addr
+ *      matches this anchor's own short address; if found, that entry's
+ *      resp_rx_ts is T4 for this anchor.  If not found, this anchor cannot
+ *      range this round (the tag did not hear its RESPONSE).
+ *   6. Combine with locally-held T2, T3 and apply the DS-TWR formula (see
+ *      the family overview above) to compute this anchor's range.
+ *   7. Forward the computed range to the hub (ADR-027, ADR-048 §3).
+ */
+typedef struct {
+    uwb_app_hdr_t               hdr;     /* Bytes 0–9: MAC header + frame-type 0x32 */
+    uwb_track_final_payload_t   payload; /* Bytes 10..: variable, see above         */
+} uwb_track_final_frame_t;
+
+/* --- DS-TWR tracking frame compile-time assertions ---------------------------
+ *
+ * Verify payload struct sizes, field offsets within payloads, payload start
+ * positions within complete frame structs, the agreement between
+ * UWB_OFF_TRACK_* constants and actual struct field positions, and the
+ * TRACK_FINAL variable-length size bound against UWB_MAX_STD_PSDU_SIZE.
+ *
+ * Fix the struct if any assertion fires; do not relax or remove the check.
+ * --------------------------------------------------------------------------- */
+
+/* --- Payload / entry sizes --------------------------------------------------- */
+UWB_STATIC_ASSERT(sizeof(uwb_track_poll_payload_t)   ==  2u,
+    "uwb_track_poll_payload_t must be exactly 2 bytes (round_seq only)");
+UWB_STATIC_ASSERT(sizeof(uwb_track_resp_payload_t)   == 13u,
+    "uwb_track_resp_payload_t must be exactly 13 bytes (round_seq + T2 + T3 + slot idx)");
+UWB_STATIC_ASSERT(sizeof(uwb_track_final_response_t) == UWB_TRACK_FINAL_RESPONSE_SIZE,
+    "uwb_track_final_response_t must equal UWB_TRACK_FINAL_RESPONSE_SIZE (7 bytes)");
+
+/* --- Complete frame sizes ------------------------------------------------------ */
+UWB_STATIC_ASSERT(sizeof(uwb_track_poll_frame_t) == UWB_TRACK_POLL_FRAME_SIZE,
+    "uwb_track_poll_frame_t must equal UWB_TRACK_POLL_FRAME_SIZE (12 bytes)");
+UWB_STATIC_ASSERT(sizeof(uwb_track_resp_frame_t) == UWB_TRACK_RESPONSE_FRAME_SIZE,
+    "uwb_track_resp_frame_t must equal UWB_TRACK_RESPONSE_FRAME_SIZE (23 bytes)");
+UWB_STATIC_ASSERT(sizeof(uwb_track_final_frame_t) == UWB_TRACK_FINAL_MAX_FRAME_SIZE,
+    "uwb_track_final_frame_t (max-size staging buffer) must equal UWB_TRACK_FINAL_MAX_FRAME_SIZE");
+
+/* --- Field offsets within payload structs --------------------------------------- */
+UWB_STATIC_ASSERT(offsetof(uwb_track_resp_payload_t, round_seq)    == 0u,
+    "track resp payload: round_seq must be at offset 0");
+UWB_STATIC_ASSERT(offsetof(uwb_track_resp_payload_t, poll_rx_ts)   == 2u,
+    "track resp payload: poll_rx_ts must be at offset 2");
+UWB_STATIC_ASSERT(offsetof(uwb_track_resp_payload_t, resp_tx_ts)   == 7u,
+    "track resp payload: resp_tx_ts must be at offset 7");
+UWB_STATIC_ASSERT(offsetof(uwb_track_resp_payload_t, resp_slot_idx) == 12u,
+    "track resp payload: resp_slot_idx must be at offset 12");
+
+UWB_STATIC_ASSERT(offsetof(uwb_track_final_payload_t, round_seq)      == 0u,
+    "track final payload: round_seq must be at offset 0");
+UWB_STATIC_ASSERT(offsetof(uwb_track_final_payload_t, poll_tx_ts)     == 2u,
+    "track final payload: poll_tx_ts must be at offset 2");
+UWB_STATIC_ASSERT(offsetof(uwb_track_final_payload_t, final_tx_ts)    == 7u,
+    "track final payload: final_tx_ts must be at offset 7");
+UWB_STATIC_ASSERT(offsetof(uwb_track_final_payload_t, response_count) == 12u,
+    "track final payload: response_count must be at offset 12");
+UWB_STATIC_ASSERT(offsetof(uwb_track_final_payload_t, responses)      == 13u,
+    "track final payload: responses[] must start at offset 13");
+
+UWB_STATIC_ASSERT(offsetof(uwb_track_final_response_t, anchor_addr) == 0u,
+    "track final response entry: anchor_addr must be at offset 0");
+UWB_STATIC_ASSERT(offsetof(uwb_track_final_response_t, resp_rx_ts)  == 2u,
+    "track final response entry: resp_rx_ts must be at offset 2");
+
+/* --- Payload start offsets within complete frame structs ------------------------ */
+UWB_STATIC_ASSERT(offsetof(uwb_track_poll_frame_t,  payload) == 10u,
+    "uwb_track_poll_frame_t.payload must start at byte offset 10");
+UWB_STATIC_ASSERT(offsetof(uwb_track_resp_frame_t,  payload) == 10u,
+    "uwb_track_resp_frame_t.payload must start at byte offset 10");
+UWB_STATIC_ASSERT(offsetof(uwb_track_final_frame_t, payload) == 10u,
+    "uwb_track_final_frame_t.payload must start at byte offset 10");
+
+/* --- UWB_OFF_TRACK_* constants vs actual struct positions ----------------------- */
+
+/* round_seq (verified against the POLL frame; same offset in RESPONSE/FINAL) */
+UWB_STATIC_ASSERT(
+    UWB_OFF_TRACK_ROUND_SEQ == (offsetof(uwb_track_poll_frame_t, payload) +
+                                 offsetof(uwb_track_poll_payload_t, round_seq)),
+    "UWB_OFF_TRACK_ROUND_SEQ must equal the absolute byte offset of poll round_seq");
+
+/* RESPONSE payload fields */
+UWB_STATIC_ASSERT(
+    UWB_OFF_TRACK_RESP_ROUND_SEQ == (offsetof(uwb_track_resp_frame_t, payload) +
+                                      offsetof(uwb_track_resp_payload_t, round_seq)),
+    "UWB_OFF_TRACK_RESP_ROUND_SEQ must equal the absolute byte offset of round_seq");
+UWB_STATIC_ASSERT(
+    UWB_OFF_TRACK_RESP_POLL_RX_TS == (offsetof(uwb_track_resp_frame_t, payload) +
+                                       offsetof(uwb_track_resp_payload_t, poll_rx_ts)),
+    "UWB_OFF_TRACK_RESP_POLL_RX_TS must equal the absolute byte offset of poll_rx_ts");
+UWB_STATIC_ASSERT(
+    UWB_OFF_TRACK_RESP_RESP_TX_TS == (offsetof(uwb_track_resp_frame_t, payload) +
+                                       offsetof(uwb_track_resp_payload_t, resp_tx_ts)),
+    "UWB_OFF_TRACK_RESP_RESP_TX_TS must equal the absolute byte offset of resp_tx_ts");
+UWB_STATIC_ASSERT(
+    UWB_OFF_TRACK_RESP_SLOT_IDX == (offsetof(uwb_track_resp_frame_t, payload) +
+                                     offsetof(uwb_track_resp_payload_t, resp_slot_idx)),
+    "UWB_OFF_TRACK_RESP_SLOT_IDX must equal the absolute byte offset of resp_slot_idx");
+
+/* FINAL payload fields (fixed portion) */
+UWB_STATIC_ASSERT(
+    UWB_OFF_TRACK_FINAL_ROUND_SEQ == (offsetof(uwb_track_final_frame_t, payload) +
+                                       offsetof(uwb_track_final_payload_t, round_seq)),
+    "UWB_OFF_TRACK_FINAL_ROUND_SEQ must equal the absolute byte offset of round_seq");
+UWB_STATIC_ASSERT(
+    UWB_OFF_TRACK_FINAL_POLL_TX_TS == (offsetof(uwb_track_final_frame_t, payload) +
+                                        offsetof(uwb_track_final_payload_t, poll_tx_ts)),
+    "UWB_OFF_TRACK_FINAL_POLL_TX_TS must equal the absolute byte offset of poll_tx_ts");
+UWB_STATIC_ASSERT(
+    UWB_OFF_TRACK_FINAL_FINAL_TX_TS == (offsetof(uwb_track_final_frame_t, payload) +
+                                         offsetof(uwb_track_final_payload_t, final_tx_ts)),
+    "UWB_OFF_TRACK_FINAL_FINAL_TX_TS must equal the absolute byte offset of final_tx_ts");
+UWB_STATIC_ASSERT(
+    UWB_OFF_TRACK_FINAL_RESPONSE_COUNT == (offsetof(uwb_track_final_frame_t, payload) +
+                                            offsetof(uwb_track_final_payload_t, response_count)),
+    "UWB_OFF_TRACK_FINAL_RESPONSE_COUNT must equal the absolute byte offset of response_count");
+UWB_STATIC_ASSERT(
+    UWB_OFF_TRACK_FINAL_RESPONSES == (offsetof(uwb_track_final_frame_t, payload) +
+                                       offsetof(uwb_track_final_payload_t, responses)),
+    "UWB_OFF_TRACK_FINAL_RESPONSES must equal the absolute byte offset of responses[]");
+UWB_STATIC_ASSERT(
+    UWB_TRACK_FINAL_FIXED_SIZE == UWB_OFF_TRACK_FINAL_RESPONSES,
+    "UWB_TRACK_FINAL_FIXED_SIZE must equal the absolute byte offset of responses[]");
+
+/* FINAL per-entry fields */
+UWB_STATIC_ASSERT(
+    UWB_OFF_TRACK_FINAL_ENTRY_ANCHOR_ADDR == offsetof(uwb_track_final_response_t, anchor_addr),
+    "UWB_OFF_TRACK_FINAL_ENTRY_ANCHOR_ADDR must equal the offset of anchor_addr within an entry");
+UWB_STATIC_ASSERT(
+    UWB_OFF_TRACK_FINAL_ENTRY_RESP_RX_TS == offsetof(uwb_track_final_response_t, resp_rx_ts),
+    "UWB_OFF_TRACK_FINAL_ENTRY_RESP_RX_TS must equal the offset of resp_rx_ts within an entry");
+
+/* --- Variable-length size bound: TRACK_FINAL must never exceed the standard
+ * IEEE 802.15.4 PSDU, even at the maximum response count. --------------------- */
+UWB_STATIC_ASSERT(UWB_TRACK_FINAL_MAX_RESPONSES <= 255u,
+    "response_count is a single byte; UWB_TRACK_FINAL_MAX_RESPONSES must fit in uint8_t");
+UWB_STATIC_ASSERT(UWB_TRACK_FINAL_MAX_FRAME_SIZE <= UWB_MAX_STD_PSDU_SIZE,
+    "TRACK_FINAL at UWB_TRACK_FINAL_MAX_RESPONSES must fit the standard 802.15.4 PSDU "
+    "(125 bytes) — lower UWB_TRACK_FINAL_MAX_RESPONSES or move to extended-frame PHR mode");
 
 /* =========================================================================
  * Aloha join exchange — protocol description

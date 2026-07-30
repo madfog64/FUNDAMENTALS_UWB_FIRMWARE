@@ -15,7 +15,7 @@
  * that any translation unit including uwb_frames.h can also include this
  * file and get a hard compile-time error if the vendored header's protocol
  * version ever drifts from the version this firmware was written against
- * (0.6) — e.g. because someone updated uwb_frames.h without following the
+ * (0.7) — e.g. because someone updated uwb_frames.h without following the
  * re-vendor procedure, or pinned a version bump without reviewing frame-
  * handling code for breakage.
  *
@@ -33,7 +33,7 @@
 
 #include "uwb_frames.h"
 
-#if (UWB_PROTOCOL_VERSION_MAJOR != 0) || (UWB_PROTOCOL_VERSION_MINOR != 6)
+#if (UWB_PROTOCOL_VERSION_MAJOR != 0) || (UWB_PROTOCOL_VERSION_MINOR != 7)
 #  error "Unexpected UWB protocol version — re-pin contracts/uwb into this firmware"
 #endif
 
