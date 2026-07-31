@@ -42,16 +42,27 @@ UWB_CONTRACTS_FRAMES_VERSION=0.7
 #
 # Source repo:  https://github.com/madfog64/FUNDAMENTALS_SPORTS
 # Directory:    contracts/anchor-link/
-# Protocol ver: ANCHOR_LINK_PROTOCOL_VERSION = "0.2"
+# Protocol ver: ANCHOR_LINK_PROTOCOL_VERSION = "0.4"
 #
 # Files pinned here:
-#   anchor_firmware/src/anchor_link.h  <- contracts/anchor-link/anchor_link.h @ v0.2
+#   anchor_firmware/src/anchor_link.h  <- contracts/anchor-link/anchor_link.h @ v0.4
 #
-# anchor_firmware/src/anchor_link_codec.c enforces this pin at compile time
-# via ANCHOR_LINK_STATIC_ASSERT guards on ANCHOR_LINK_PROTOCOL_VERSION_MAJOR/
-# MINOR, and anchor_link_codec_decode_frame() rejects any received frame
-# whose version_major differs from ANCHOR_LINK_PROTOCOL_VERSION_MAJOR at
-# runtime (contracts/anchor-link/README.md "Version mismatch detection").
+# anchor_link_codec_decode_frame() rejects any received frame whose
+# version_major differs from ANCHOR_LINK_PROTOCOL_VERSION_MAJOR at runtime
+# (contracts/anchor-link/README.md "Version mismatch detection");
+# anchor_link.h's own ANCHOR_LINK_STATIC_ASSERT guards enforce every payload
+# struct's size/offset layout at compile time.
+#
+# 0.4 (UWB-385/UWB-386, jumped directly from the previously-pinned 0.2 --
+# skipping the intermediate 0.3 tag, since nothing in this repo had re-pinned
+# at 0.3 yet): CONFIG gained the `phase` byte (v0.3, UWB-379/380, not
+# consumed by this ticket beyond decoding it) and four appended DS-TWR
+# superframe schedule fields -- tag_slot_count/base_reply_delay_dtu/
+# poll_airtime_dtu/final_airtime_dtu (v0.4, UWB-385) -- now consumed by
+# anchor_firmware/src/ds_twr_config_schedule.c so the DS-TWR coordinator and
+# every DS-TWR responder derive their round/superframe timing from the SAME
+# CONFIG-sourced values (UWB-386; see that module's doc comment for the
+# single-source rationale this ticket introduced after the UWB-384 review).
 #
 # To upgrade:
 #   1. Copy the new anchor_link.h from the contracts repo into
@@ -61,4 +72,4 @@ UWB_CONTRACTS_FRAMES_VERSION=0.7
 #      re-derive any golden-byte fixtures in tests/anchor_link_codec/.
 #   4. Run 'west build -b nrf52dk_nrf52832 anchor_firmware' and
 #      'west twister -p unit_testing -T tests/'.
-ANCHOR_LINK_CONTRACTS_VERSION=0.2
+ANCHOR_LINK_CONTRACTS_VERSION=0.4

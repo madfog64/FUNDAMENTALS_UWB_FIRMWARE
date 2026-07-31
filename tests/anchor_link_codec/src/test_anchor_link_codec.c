@@ -6,7 +6,7 @@
  *
  * Golden-byte fixtures below were generated with the independent Python
  * reference codec, contracts/anchor-link/validate.py (FUNDAMENTALS_SPORTS
- * repo, pinned at ANCHOR_LINK_PROTOCOL_VERSION "0.2" -- see this repo's
+ * repo, pinned at ANCHOR_LINK_PROTOCOL_VERSION "0.4" -- see this repo's
  * CONTRACTS_VERSION), via a small ad hoc script that imports validate.py and
  * calls its encode_frame()/encode_config()/encode_status()/
  * encode_report_ds_twr()/encode_report_tdoa() for the field values commented
@@ -23,6 +23,14 @@
  * contracts/anchor-link/README.md's "Round-trip conformance check" section
  * intends for consuming repos.
  *
+ * CONFIG fixtures were regenerated for v0.4 (UWB-385/UWB-386: CONFIG's phase
+ * byte, appended v0.3, plus the four appended DS-TWR superframe schedule
+ * fields -- tag_slot_count/base_reply_delay_dtu/poll_airtime_dtu/
+ * final_airtime_dtu, appended v0.4 -- grow the payload from 29 to 43 bytes).
+ * This repo jumped directly from the previously-pinned v0.2 to v0.4 (see
+ * CONTRACTS_VERSION), so these fixtures now also exercise the phase byte for
+ * the first time.
+ *
  * Covers:
  *   1-2.   anchor_link_codec_encode_frame() -- envelope round trip, and
  *          payload_len/out_cap bounds rejection.
@@ -31,9 +39,11 @@
  *          malformed-frame rejection (empty, truncated header, truncated
  *          payload/CRC, bad magic, bad major version, bad CRC, oversized
  *          payload_len claim independent of buffer length).
- *   9-11.  anchor_link_codec_decode_config() -- byte-exact field decode
- *          against two CONFIG fixtures (tdoa/responder/small values,
- *          ds_twr/responder/max values), and truncated-payload rejection.
+ *   9-13.  anchor_link_codec_decode_config() -- byte-exact field decode
+ *          against three CONFIG fixtures (tdoa/responder/small values with
+ *          all-zero v0.4 schedule fields, ds_twr/responder/max values
+ *          including max v0.4 schedule fields, ds_twr/coordinator/
+ *          non-trivial schedule values), and truncated-payload rejection.
  *   12-15. anchor_link_codec_encode_status() -- byte-exact frame against the
  *          STATUS fixture, and out_cap-too-small rejection.
  *   16-20. anchor_link_codec_encode_report_ds_twr() -- byte-exact frame for
@@ -68,42 +78,80 @@ ZTEST_SUITE(anchor_link_codec, NULL, NULL, NULL, NULL, NULL);
 
 /* CONFIG: tdoa / responder / own_anchor_addr=7 / clock_master=False /
  * session_id=0102...10 / slot_idx=3 / slot_count=24 / slot_duration_us=500 /
- * guard_time_us=50 / antenna_delay_dtu=16450 */
-static const uint8_t FIXTURE_CONFIG_TDOA[41] = {
-    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x02, 0x10, 0x00, 0x1D, 0x00, 0x00, 0x00, 0x07, 0x00,
+ * guard_time_us=50 / antenna_delay_dtu=16450 / phase=TRACKING /
+ * tag_slot_count=0 / base_reply_delay_dtu=0 / poll_airtime_dtu=0 /
+ * final_airtime_dtu=0 (v0.4 schedule fields are meaningless in tdoa mode --
+ * see anchor_link.h's CONFIG payload doc block -- so this fixture keeps them
+ * all-zero, matching what a real tdoa-mode gateway would send) */
+static const uint8_t FIXTURE_CONFIG_TDOA[55] = {
+    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x04, 0x10, 0x00, 0x2B, 0x00, 0x00, 0x00, 0x07, 0x00,
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D,
-    0x0E, 0x0F, 0x10, 0x03, 0x18, 0xF4, 0x01, 0x32, 0x00, 0x42, 0x40, 0x56, 0xBF,
+    0x0E, 0x0F, 0x10, 0x03, 0x18, 0xF4, 0x01, 0x32, 0x00, 0x42, 0x40, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2E, 0x76,
 };
 
 /* CONFIG: ds_twr / responder / own_anchor_addr=65535 / clock_master=False /
  * session_id=all-zero (no active session) / slot_idx=255 / slot_count=255 /
- * slot_duration_us=65535 / guard_time_us=65535 / antenna_delay_dtu=65535 */
-static const uint8_t FIXTURE_CONFIG_MAX[41] = {
-    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x02, 0x10, 0x00, 0x1D, 0x00, 0x01, 0x00, 0xFF, 0xFF,
+ * slot_duration_us=65535 / guard_time_us=65535 / antenna_delay_dtu=65535 /
+ * phase=TRACKING / tag_slot_count=255 / base_reply_delay_dtu=0xFFFFFFFF /
+ * poll_airtime_dtu=0xFFFFFFFF / final_airtime_dtu=0xFFFFFFFF (v0.4 schedule
+ * fields pushed to every anchor, not just the coordinator -- responders must
+ * decode them too even though only the coordinator consumes them to build
+ * the schedule, ds_twr_config_schedule.c) */
+static const uint8_t FIXTURE_CONFIG_MAX[55] = {
+    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x04, 0x10, 0x00, 0x2B, 0x00, 0x01, 0x00, 0xFF, 0xFF,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x76, 0xEC,
+    0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x72, 0xED,
 };
 
-/* STATUS: fw 0.1.0 / health_flags=DW1000_OK / uptime_s=42 */
+/* CONFIG: ds_twr / coordinator / own_anchor_addr=100 / clock_master=True /
+ * session_id=0x33 x16 / slot_idx=0 / slot_count=8 (per-round ANCHOR sub-slot
+ * count) / slot_duration_us=200 (one anchor RESPONSE sub-slot) /
+ * guard_time_us=50 / antenna_delay_dtu=16450 / phase=TRACKING /
+ * tag_slot_count=12 / base_reply_delay_dtu=25000 / poll_airtime_dtu=1100 /
+ * final_airtime_dtu=1300 -- a non-trivial, non-boundary v0.4 schedule (mirrors
+ * contracts/anchor-link/validate.py's own "DS-TWR superframe schedule
+ * fixture"), the shape ds_twr_config_schedule_from_config() consumes to build
+ * the coordinator/responder shared ds_twr_round_schedule_t (UWB-386). */
+static const uint8_t FIXTURE_CONFIG_DS_TWR_SCHEDULE[55] = {
+    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x04, 0x10, 0x00, 0x2B, 0x00, 0x01, 0x01, 0x64, 0x00,
+    0x01, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+    0x33, 0x33, 0x33, 0x00, 0x08, 0xC8, 0x00, 0x32, 0x00, 0x42, 0x40, 0x00, 0x0C, 0xA8,
+    0x61, 0x00, 0x00, 0x4C, 0x04, 0x00, 0x00, 0x14, 0x05, 0x00, 0x00, 0xBE, 0x46,
+};
+
+/* STATUS: fw 0.1.0 / health_flags=DW1000_OK / uptime_s=42
+ *
+ * Every fixture below was regenerated for v0.4 (UWB-386): even fixtures
+ * whose message TYPE is untouched by v0.4 (STATUS/REPORT_DS_TWR/REPORT_TDOA)
+ * still change on the wire, because anchor_link_codec_encode_frame() writes
+ * the CURRENT ANCHOR_LINK_PROTOCOL_VERSION_MINOR (now 4, was 2) into every
+ * outgoing frame's header regardless of message type -- and the CRC covers
+ * that header byte, so the trailing CRC bytes change too. Decoding is
+ * unaffected (anchor_link_codec_decode_frame() only checks version_MAJOR,
+ * per README.md's "Version pinning" section), which is why only the
+ * CONFIG-payload fixtures needed new trailing bytes in the v0.3 jump but
+ * EVERY encode-side golden fixture needs regenerating here. */
 static const uint8_t FIXTURE_STATUS[20] = {
-    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x02, 0x20, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00, 0x01,
-    0x2A, 0x00, 0x00, 0x00, 0x1E, 0xA2,
+    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x04, 0x20, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00, 0x01,
+    0x2A, 0x00, 0x00, 0x00, 0x75, 0x2D,
 };
 
 /* REPORT_DS_TWR: tag_addr=1 / exchange_seq=0 / range_count=0 (the stub-report
  * case an anchor with nothing to report yet sends) */
 static const uint8_t FIXTURE_REPORT_DS_TWR_EMPTY[16] = {
-    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x02, 0x01, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00,
-    0x45, 0x0F,
+    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x04, 0x01, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0xCD, 0x55,
 };
 
 /* REPORT_DS_TWR: tag_addr=1 / exchange_seq=7 / one range entry
  * (anchor_addr=100, range_mm=4321, quality present, fp_index_db=-82.5,
  * rx_power_db=-80.25, nlos_suspect=False, valid=True) */
 static const uint8_t FIXTURE_REPORT_DS_TWR_ONE[32] = {
-    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x02, 0x01, 0x00, 0x14, 0x00, 0x01, 0x00, 0x07, 0x01,
+    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x04, 0x01, 0x00, 0x14, 0x00, 0x01, 0x00, 0x07, 0x01,
     0x64, 0x00, 0xE1, 0x10, 0x00, 0x00, 0x00, 0x00, 0xA5, 0xC2, 0x00, 0x80, 0xA0, 0xC2,
-    0x03, 0x01, 0xFB, 0xE0,
+    0x03, 0x01, 0x62, 0x6D,
 };
 
 /* REPORT_DS_TWR: tag_addr=1 / exchange_seq=3 / one range entry
@@ -113,43 +161,43 @@ static const uint8_t FIXTURE_REPORT_DS_TWR_ONE[32] = {
  * present, matching contracts/anchor-link/validate.py's canonical
  * RangeEntry(fp_index_db=None, rx_power_db=None) encoding byte-for-byte. */
 static const uint8_t FIXTURE_REPORT_DS_TWR_NO_QUALITY[32] = {
-    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x02, 0x01, 0x00, 0x14, 0x00, 0x01, 0x00, 0x03, 0x01,
+    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x04, 0x01, 0x00, 0x14, 0x00, 0x01, 0x00, 0x03, 0x01,
     0xC8, 0x00, 0xDC, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x01, 0x40, 0xA2,
+    0x00, 0x01, 0xD9, 0x2F,
 };
 
 /* REPORT_TDOA: tag_addr=1 / blink_count=0 / rx_ts=0 / no quality block
  * (the stub-report case, and the common "no NLOS reporting yet" case) */
 static const uint8_t FIXTURE_REPORT_TDOA_NO_QUALITY[22] = {
-    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x02, 0x02, 0x00, 0x0A, 0x00, 0x01, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x6A,
+    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x04, 0x02, 0x00, 0x0A, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x62, 0xBC,
 };
 
 /* REPORT_TDOA: tag_addr=7 / blink_count=100 / rx_ts=0xABCDEF0123 / quality
  * present, fp_index_db=-84.5, rx_power_db=-79.0, nlos_suspect=True */
 static const uint8_t FIXTURE_REPORT_TDOA_QUALITY[30] = {
-    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x02, 0x02, 0x00, 0x12, 0x00, 0x07, 0x00, 0x64, 0x00,
+    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x04, 0x02, 0x00, 0x12, 0x00, 0x07, 0x00, 0x64, 0x00,
     0x23, 0x01, 0xEF, 0xCD, 0xAB, 0x07, 0x00, 0x00, 0xA9, 0xC2, 0x00, 0x00, 0x9E, 0xC2,
-    0xB7, 0x99,
+    0xAC, 0xD7,
 };
 
 /* Malformed-frame fixtures, derived from a good STATUS frame
  * (fw 1.2.3 / health_flags=DW1000_OK / uptime_s=100). */
 static const uint8_t FIXTURE_GOOD_STATUS_ALT[20] = {
-    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x02, 0x20, 0x00, 0x08, 0x00, 0x01, 0x02, 0x03, 0x01,
-    0x64, 0x00, 0x00, 0x00, 0x69, 0x3F,
+    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x04, 0x20, 0x00, 0x08, 0x00, 0x01, 0x02, 0x03, 0x01,
+    0x64, 0x00, 0x00, 0x00, 0x02, 0xB0,
 };
 static const uint8_t FIXTURE_BAD_MAGIC[20] = {
-    0x58, 0x58, 0x58, 0x58, 0x00, 0x02, 0x20, 0x00, 0x08, 0x00, 0x01, 0x02, 0x03, 0x01,
-    0x64, 0x00, 0x00, 0x00, 0x69, 0x3F,
+    0x58, 0x58, 0x58, 0x58, 0x00, 0x04, 0x20, 0x00, 0x08, 0x00, 0x01, 0x02, 0x03, 0x01,
+    0x64, 0x00, 0x00, 0x00, 0x02, 0xB0,
 };
 static const uint8_t FIXTURE_BAD_VERSION[20] = {
-    0x41, 0x4C, 0x4E, 0x4B, 0x01, 0x02, 0x20, 0x00, 0x08, 0x00, 0x01, 0x02, 0x03, 0x01,
-    0x64, 0x00, 0x00, 0x00, 0x69, 0x3F,
+    0x41, 0x4C, 0x4E, 0x4B, 0x01, 0x04, 0x20, 0x00, 0x08, 0x00, 0x01, 0x02, 0x03, 0x01,
+    0x64, 0x00, 0x00, 0x00, 0x02, 0xB0,
 };
 static const uint8_t FIXTURE_BAD_CRC[20] = {
-    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x02, 0x20, 0x00, 0x08, 0x00, 0x01, 0x02, 0x03, 0x01,
-    0x64, 0x00, 0x00, 0x00, 0x69, 0xC0,
+    0x41, 0x4C, 0x4E, 0x4B, 0x00, 0x04, 0x20, 0x00, 0x08, 0x00, 0x01, 0x02, 0x03, 0x01,
+    0x64, 0x00, 0x00, 0x00, 0xFD, 0xB0,
 };
 
 /* ---------------------------------------------------------------------------
@@ -350,6 +398,11 @@ ZTEST(anchor_link_codec, test_decode_config_tdoa_fixture)
     zassert_equal(cfg.slot_duration_us, 500, "slot_duration_us");
     zassert_equal(cfg.guard_time_us, 50, "guard_time_us");
     zassert_equal(cfg.antenna_delay_dtu, 16450, "antenna_delay_dtu");
+    zassert_equal(cfg.phase, ANCHOR_LINK_PHASE_TRACKING, "phase");
+    zassert_equal(cfg.tag_slot_count, 0, "tag_slot_count");
+    zassert_equal(cfg.base_reply_delay_dtu, 0, "base_reply_delay_dtu");
+    zassert_equal(cfg.poll_airtime_dtu, 0, "poll_airtime_dtu");
+    zassert_equal(cfg.final_airtime_dtu, 0, "final_airtime_dtu");
 }
 
 ZTEST(anchor_link_codec, test_decode_config_max_values_fixture)
@@ -376,6 +429,43 @@ ZTEST(anchor_link_codec, test_decode_config_max_values_fixture)
     zassert_equal(cfg.slot_duration_us, 65535, "slot_duration_us");
     zassert_equal(cfg.guard_time_us, 65535, "guard_time_us");
     zassert_equal(cfg.antenna_delay_dtu, 65535, "antenna_delay_dtu");
+    zassert_equal(cfg.phase, ANCHOR_LINK_PHASE_TRACKING, "phase");
+    zassert_equal(cfg.tag_slot_count, 255, "tag_slot_count");
+    zassert_equal(cfg.base_reply_delay_dtu, 0xFFFFFFFFu, "base_reply_delay_dtu");
+    zassert_equal(cfg.poll_airtime_dtu, 0xFFFFFFFFu, "poll_airtime_dtu");
+    zassert_equal(cfg.final_airtime_dtu, 0xFFFFFFFFu, "final_airtime_dtu");
+}
+
+ZTEST(anchor_link_codec, test_decode_config_ds_twr_schedule_fixture)
+{
+    anchor_link_decoded_frame_t frame;
+    anchor_link_config_t cfg;
+    int ret;
+
+    ret = anchor_link_codec_decode_frame(FIXTURE_CONFIG_DS_TWR_SCHEDULE,
+                                          sizeof(FIXTURE_CONFIG_DS_TWR_SCHEDULE), &frame);
+    zassert_equal(ret, 0, "decode_frame failed: %d", ret);
+
+    ret = anchor_link_codec_decode_config(frame.payload, frame.payload_len, &cfg);
+    zassert_equal(ret, 0, "decode_config failed: %d", ret);
+
+    zassert_equal(cfg.positioning_mode, ANCHOR_LINK_POSITIONING_MODE_DS_TWR, "positioning_mode");
+    zassert_equal(cfg.role, ANCHOR_LINK_ROLE_COORDINATOR, "role");
+    zassert_equal(cfg.own_anchor_addr, 100, "own_anchor_addr");
+    zassert_true(cfg.clock_master, "clock_master should be true");
+    for (int i = 0; i < ANCHOR_LINK_SESSION_ID_SIZE; i++) {
+        zassert_equal(cfg.session_id[i], 0x33, "session_id[%d]", i);
+    }
+    zassert_equal(cfg.slot_idx, 0, "slot_idx");
+    zassert_equal(cfg.slot_count, 8, "slot_count");
+    zassert_equal(cfg.slot_duration_us, 200, "slot_duration_us");
+    zassert_equal(cfg.guard_time_us, 50, "guard_time_us");
+    zassert_equal(cfg.antenna_delay_dtu, 16450, "antenna_delay_dtu");
+    zassert_equal(cfg.phase, ANCHOR_LINK_PHASE_TRACKING, "phase");
+    zassert_equal(cfg.tag_slot_count, 12, "tag_slot_count");
+    zassert_equal(cfg.base_reply_delay_dtu, 25000, "base_reply_delay_dtu");
+    zassert_equal(cfg.poll_airtime_dtu, 1100, "poll_airtime_dtu");
+    zassert_equal(cfg.final_airtime_dtu, 1300, "final_airtime_dtu");
 }
 
 ZTEST(anchor_link_codec, test_decode_config_wrong_payload_length)

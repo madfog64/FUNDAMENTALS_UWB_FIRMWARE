@@ -13,23 +13,42 @@
  *      antenna_delay_dtu to the DW1000 (dw1000_set_antenna_delay());
  *      periodically encode + send a STATUS/heartbeat frame.
  *
+ * DS-TWR coordinator/responder consume the CONFIG schedule (UWB-386,
+ * contracts/anchor-link v0.4/UWB-385, ADR-048 Sec2): apply_config() builds a
+ * ds_twr_round_schedule_t from CONFIG's tag_slot_count/base_reply_delay_dtu/
+ * poll_airtime_dtu/final_airtime_dtu plus slot_count/slot_duration_us/
+ * guard_time_us (ds_twr_config_schedule_from_config(),
+ * src/ds_twr_config_schedule.{h,c}) -- the SINGLE conversion point both the
+ * coordinator's beacon cadence AND the responder's RESPONSE reply-delay
+ * schedule read from below, so they can never disagree (the class of bug
+ * UWB-384 fixed once already, for the responder's own formula, but which
+ * remained possible between coordinator and responder until this ticket --
+ * see ds_twr_config_schedule.h's top-of-file doc for the full rationale).
+ * When the schedule cannot be built (a CONFIG whose schedule fields are
+ * still all-zero -- a gateway not yet upgraded to populate them, UWB-387),
+ * both fall back to the SAME pair of Kconfig values
+ * (CONFIG_UWB_DS_TWR_COORDINATOR_BEACON_INTERVAL_MS /
+ * CONFIG_UWB_DS_TWR_RESPONSE_BASE_REPLY_DELAY_DTU/
+ * CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU) -- documented in
+ * drivers/dw1000/Kconfig as a PRE-CONFIG-SCHEDULE BRING-UP DEFAULT ONLY, not
+ * the production path.
+ *
  * DS-TWR coordinator schedule beacon (UWB-370, ADR-048 Sec2/Sec7): when this
  * anchor's CONFIG selects positioning_mode=DS_TWR and role=COORDINATOR, the
  * main loop periodically calls ds_twr_coordinator_transmit()
- * (src/ds_twr_coordinator.{h,c}) to broadcast the schedule beacon.
+ * (src/ds_twr_coordinator.{h,c}) to broadcast the schedule beacon, at the
+ * cadence derived above (superframe_duration_dtu, converted to
+ * milliseconds) rather than a flat Kconfig cadence.
  *
  * DS-TWR responder exchange (UWB-369, RESPONSE reply-delay schedule fixed by
- * UWB-384): when CONFIG has positioning_mode=ds_twr with an active session,
- * each main-loop iteration also runs one ds_twr_responder_run_once()
- * (drivers/dw1000/ds_twr_responder.c) using this anchor's
- * own_anchor_addr/slot_idx/slot_count from the last-applied CONFIG (slot_idx
- * as resp_slot_idx, slot_count as anchor_count -- the RESPONSE's actual
- * scheduled reply delay is derived internally from
- * CONFIG_UWB_DS_TWR_RESPONSE_BASE_REPLY_DELAY_DTU/
- * CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU via
- * ds_twr_response_slot_map.h, not from CONFIG's slot_duration_us); a
- * completed round with a range is encoded as an anchor-link REPORT_DS_TWR and
- * sent to the Pi (quality_present=false for now).
+ * UWB-384, single-sourced from CONFIG by UWB-386): when CONFIG has
+ * positioning_mode=ds_twr with an active session, each main-loop iteration
+ * also runs one ds_twr_responder_run_once() (drivers/dw1000/
+ * ds_twr_responder.c) using this anchor's own_anchor_addr/slot_idx from the
+ * last-applied CONFIG plus the schedule's response_slot_map (or the Kconfig
+ * bring-up fallback above); a completed round with a range is encoded as an
+ * anchor-link REPORT_DS_TWR and sent to the Pi (quality_present=false for
+ * now).
  *
  * Explicitly NOT done here (later subissues, ADR-049):
  *   - TDoA passive-RX timestamping path / REPORT_TDOA is never sent.
@@ -55,6 +74,7 @@
 #include "anchor_link_codec.h"
 #include "anchor_link_uart.h"
 #include "deca_port.h"
+#include "ds_twr_config_schedule.h"
 #include "ds_twr_coordinator.h"
 #include "ds_twr_responder.h"
 #include "dw1000_config.h"
@@ -78,6 +98,37 @@ static anchor_link_config_t s_config;
 static ds_twr_coordinator_t s_ds_twr_coordinator;
 static bool s_ds_twr_coordinator_active;
 
+/* DS-TWR round schedule, single-sourced from CONFIG (UWB-386) -- see this
+ * file's top-of-file doc comment and ds_twr_config_schedule.h. Populated by
+ * apply_config() on every CONFIG; s_ds_twr_round_schedule_valid is false
+ * until a CONFIG with usable ds_twr schedule fields has been applied (e.g.
+ * before the first CONFIG, in tdoa mode, or against a pre-UWB-387 gateway
+ * that still sends all-zero schedule fields) -- both the coordinator cadence
+ * and the responder dispatch below fall back to the documented Kconfig
+ * bring-up defaults in that case. */
+static ds_twr_round_schedule_t s_ds_twr_round_schedule;
+static bool s_ds_twr_round_schedule_valid;
+
+/* 1 DTU = 1 / (128 x 499.2 MHz) s, so 1 ms = 128 x 499.2 x 1000 =
+ * 63,897,600 DTU exactly (an integer ratio, unlike the us conversion --
+ * matches drivers/dw1000/Kconfig's and ds_twr_config_schedule.c's own
+ * "63,897,600 DTU per millisecond" documentation). */
+#define DS_TWR_DTU_PER_MS 63897600ULL
+
+/* Convert a schedule duration (DW1000 time units) into whole milliseconds,
+ * rounded to nearest, for driving k_uptime_get()-based main-loop cadence --
+ * clamped to a minimum of 1 ms so a (pathologically small, e.g. test-only)
+ * schedule can never collapse the main loop into a busy-spin. */
+static uint32_t ds_twr_dtu_to_ms_round(uint32_t dtu)
+{
+    uint64_t ms = ((uint64_t)dtu + (DS_TWR_DTU_PER_MS / 2ULL)) / DS_TWR_DTU_PER_MS;
+
+    if (ms == 0ULL) {
+        ms = 1ULL;
+    }
+    return (uint32_t)ms;
+}
+
 /* Real "now" wiring for ds_twr_coordinator_config_t::now_get -- same pattern
  * samples/tag_join_track/src/main.c's real_now_get() already uses (see
  * dw1000_ranging.h's bring-up note: dwt_readsystimestamphi32() << 8 is the
@@ -95,6 +146,26 @@ static bool session_id_is_active(const uint8_t session_id[ANCHOR_LINK_SESSION_ID
     return memcmp(session_id, zero, ANCHOR_LINK_SESSION_ID_SIZE) != 0;
 }
 
+/* This CONFIG's DS-TWR response sub-slot layout -- the schedule's
+ * response_slot_map when s_ds_twr_round_schedule_valid, else the documented
+ * pre-CONFIG-schedule Kconfig bring-up default (drivers/dw1000/Kconfig).
+ * Shared by the responder dispatch (run_ds_twr_round()) -- the coordinator
+ * cadence below reads the same s_ds_twr_round_schedule directly, so both
+ * always agree (UWB-386's single-source requirement). */
+static ds_twr_response_slot_map_config_t current_ds_twr_slot_map_config(void)
+{
+    if (s_ds_twr_round_schedule_valid) {
+        return s_ds_twr_round_schedule.config.response_slot_map;
+    }
+
+    const ds_twr_response_slot_map_config_t fallback = {
+        .anchor_count = s_config.slot_count,
+        .base_reply_delay_dtu = CONFIG_UWB_DS_TWR_RESPONSE_BASE_REPLY_DELAY_DTU,
+        .sub_slot_duration_dtu = CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU,
+    };
+    return fallback;
+}
+
 static void apply_config(const anchor_link_config_t *cfg)
 {
     /* antenna_delay_dtu (ADR-049/contracts/anchor-link's CONFIG payload) is
@@ -106,13 +177,35 @@ static void apply_config(const anchor_link_config_t *cfg)
     s_config = *cfg;
     s_config_applied = true;
 
+    /* DS-TWR round schedule (UWB-386) -- the single conversion point both
+     * the coordinator cadence and the responder dispatch below read from.
+     * ds_twr_config_schedule_from_config() itself rejects non-ds_twr CONFIGs
+     * and an all-zero (pre-UWB-387 gateway) schedule -- both cases leave
+     * s_ds_twr_round_schedule_valid false, and every consumer below falls
+     * back to the documented Kconfig bring-up default (see this file's
+     * top-of-file doc comment). */
+    int schedule_ret = ds_twr_config_schedule_from_config(cfg, &s_ds_twr_round_schedule);
+
+    s_ds_twr_round_schedule_valid = (schedule_ret == 0);
+    if (!s_ds_twr_round_schedule_valid &&
+        cfg->positioning_mode == ANCHOR_LINK_POSITIONING_MODE_DS_TWR) {
+        LOG_WRN("CONFIG ds_twr schedule fields unusable (ret=%d, "
+                "tag_slot_count=%u) -- falling back to pre-CONFIG-schedule "
+                "Kconfig bring-up defaults",
+                schedule_ret, cfg->tag_slot_count);
+    }
+
     /* DS-TWR coordinator (UWB-370): this anchor drives the schedule beacon
      * iff CONFIG selects both ds_twr mode AND the coordinator role -- see
      * anchor_link.h's anchor_link_role_t doc comment ("Main anchor: ...
      * DS-TWR coordinator/scheduler + hub (ds_twr mode)"). Re-initialising
      * on every CONFIG keeps this anchor's coordinator state consistent with
      * whatever the Pi most recently pushed (e.g. a session
-     * start/reconfiguration, or a role/mode change). */
+     * start/reconfiguration, or a role/mode change). period_dtu remains the
+     * Kconfig-provisioned delayed-TX scheduling look-ahead margin (NOT the
+     * beacon cadence -- see ds_twr_coordinator.h's "period_dtu is a
+     * look-ahead margin" section); only the main loop's beacon CADENCE
+     * (next_ds_twr_beacon_ms) is derived from the schedule below. */
     s_ds_twr_coordinator_active =
         (cfg->positioning_mode == ANCHOR_LINK_POSITIONING_MODE_DS_TWR) &&
         (cfg->role == ANCHOR_LINK_ROLE_COORDINATOR);
@@ -127,10 +220,12 @@ static void apply_config(const anchor_link_config_t *cfg)
     ds_twr_coordinator_init(&s_ds_twr_coordinator, &ds_twr_cfg);
 
     LOG_INF("CONFIG applied: mode=%u role=%u own_addr=0x%04X clock_master=%d "
-            "slot=%u/%u antenna_delay_dtu=%u session_active=%d ds_twr_coordinator=%d",
+            "slot=%u/%u antenna_delay_dtu=%u session_active=%d ds_twr_coordinator=%d "
+            "ds_twr_schedule_valid=%d",
             cfg->positioning_mode, cfg->role, cfg->own_anchor_addr, cfg->clock_master,
             cfg->slot_idx, cfg->slot_count, cfg->antenna_delay_dtu,
-            session_id_is_active(cfg->session_id), s_ds_twr_coordinator_active);
+            session_id_is_active(cfg->session_id), s_ds_twr_coordinator_active,
+            s_ds_twr_round_schedule_valid);
 }
 
 static void handle_incoming_frames(void)
@@ -240,9 +335,10 @@ static void send_heartbeat(void)
  */
 static void run_ds_twr_round(void)
 {
+    const ds_twr_response_slot_map_config_t slot_map_config = current_ds_twr_slot_map_config();
     ds_twr_responder_round_t round;
     ds_twr_responder_status_t status = ds_twr_responder_run_once(
-        s_config.own_anchor_addr, s_config.slot_idx, s_config.slot_count, &round);
+        s_config.own_anchor_addr, s_config.slot_idx, &slot_map_config, &round);
 
     if (status != DS_TWR_RESPONDER_ROUND_OK) {
         /* DS_TWR_RESPONDER_NO_POLL is the common idle case (no tag currently
@@ -331,7 +427,12 @@ int main(void)
 
         /* DS-TWR coordinator schedule beacon (UWB-370) -- no-op when this
          * anchor is not configured as ds_twr coordinator (see
-         * apply_config()/ds_twr_coordinator_transmit()'s own no-op path). */
+         * apply_config()/ds_twr_coordinator_transmit()'s own no-op path).
+         * Cadence (UWB-386): the CONFIG-derived superframe duration when a
+         * schedule was successfully built from the last-applied CONFIG,
+         * else the documented pre-CONFIG-schedule Kconfig bring-up default
+         * -- NEVER CONFIG_UWB_DS_TWR_COORDINATOR_BEACON_INTERVAL_MS on the
+         * active (session-configured) path. */
         if (now_ms >= next_ds_twr_beacon_ms) {
             if (s_ds_twr_coordinator_active) {
                 int beacon_ret = ds_twr_coordinator_transmit(&s_ds_twr_coordinator);
@@ -340,7 +441,13 @@ int main(void)
                     LOG_WRN("ds_twr_coordinator_transmit failed: %d", beacon_ret);
                 }
             }
-            next_ds_twr_beacon_ms = now_ms + CONFIG_UWB_DS_TWR_COORDINATOR_BEACON_INTERVAL_MS;
+
+            uint32_t beacon_interval_ms = s_ds_twr_round_schedule_valid
+                ? ds_twr_dtu_to_ms_round(ds_twr_round_schedule_superframe_duration_dtu(
+                      &s_ds_twr_round_schedule))
+                : (uint32_t)CONFIG_UWB_DS_TWR_COORDINATOR_BEACON_INTERVAL_MS;
+
+            next_ds_twr_beacon_ms = now_ms + (int64_t)beacon_interval_ms;
         }
 
         k_sleep(K_MSEC(20));

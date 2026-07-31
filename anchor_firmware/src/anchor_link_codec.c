@@ -212,6 +212,11 @@ int anchor_link_codec_decode_config(const uint8_t *payload, uint16_t payload_len
     out->slot_duration_us = get_u16le(&payload[23]);
     out->guard_time_us = get_u16le(&payload[25]);
     out->antenna_delay_dtu = get_u16le(&payload[27]);
+    out->phase = payload[29];
+    out->tag_slot_count = payload[30];
+    out->base_reply_delay_dtu = get_u32le(&payload[31]);
+    out->poll_airtime_dtu = get_u32le(&payload[35]);
+    out->final_airtime_dtu = get_u32le(&payload[39]);
     return 0;
 }
 

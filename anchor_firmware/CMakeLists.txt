@@ -36,6 +36,10 @@ cmake_minimum_required(VERSION 3.20.0)
 #                            ds_twr_round_schedule.h and the responder.
 #   ds_twr_round_schedule.c  DS-TWR coordinator-side tag-round / superframe
 #                            layout (UWB-370, ported from UWB-359) -- pure math.
+# src/ds_twr_config_schedule.c (this app, not drivers/dw1000/) builds the
+# above ds_twr_round_schedule_t from anchor-link CONFIG's v0.4 schedule
+# fields (UWB-385/UWB-386) -- the single source both the coordinator cadence
+# and the responder dispatch in src/main.c read from.
 # twr_responder.c / twr_initiator.c / uwb_sync.c / uwb_join*.c / uwb_tracking.c
 # / uwb_standby.c are tag-role or calibration modules, deliberately NOT compiled
 # here. The mode-switch hub is UWB-373 (on the Pi).
@@ -57,6 +61,7 @@ target_sources(app PRIVATE
     src/anchor_link_codec.c
     src/anchor_link_uart.c
     src/ds_twr_coordinator.c
+    src/ds_twr_config_schedule.c
     ${DW1000_DIR}/deca_driver/deca_device.c
     ${DW1000_DIR}/deca_driver/deca_params_init.c
     ${DW1000_DIR}/port/deca_port.c   # strong SPI/GPIO port defs (no stub needed)

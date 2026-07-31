@@ -47,8 +47,8 @@ extern "C" {
  * (see README.md Sec Version pinning).
  * ========================================================================= */
 #define ANCHOR_LINK_PROTOCOL_VERSION_MAJOR 0u
-#define ANCHOR_LINK_PROTOCOL_VERSION_MINOR 2u
-#define ANCHOR_LINK_PROTOCOL_VERSION       "0.2"
+#define ANCHOR_LINK_PROTOCOL_VERSION_MINOR 4u
+#define ANCHOR_LINK_PROTOCOL_VERSION       "0.4"
 
 /* =========================================================================
  * Static assert helper (mirrors contracts/uwb/uwb_frames.h)
@@ -195,6 +195,22 @@ typedef enum {
  *   AnchorRange.quality       <-> anchor_link_range_entry_t.{fp_index_db,rx_power_db,nlos_suspect}
  *                                  (present iff QUALITY_PRESENT flag set)
  *   AnchorRange.valid         <-> anchor_link_range_entry_t.valid
+ *
+ * Calibration-phase reuse (CONFIG.phase == ANCHOR_LINK_PHASE_CALIBRATION, UWB-379/380):
+ * this SAME message type, unchanged, also carries Phase-1 anchor-calibration DS-TWR
+ * ranges (ADR-001 Phase-1, ADR-0042) — no separate calibration report type exists,
+ * because a calibration range is field-for-field identical to a tracking range. Field
+ * reinterpretation in this phase:
+ *   - tag_addr        <-> the DS-TWR *initiator's* short address — a PEER ANCHOR
+ *                         (anchor<->anchor ranging) or a REFERENCE TAG (tag->anchor
+ *                         ranging), not necessarily a tracked tag.
+ *   - ranges[].anchor_addr <-> the *reporting/responder* anchor's own short address —
+ *                         same meaning as in tracking (this anchor's range to the
+ *                         initiator).
+ * The Pi gateway (UWB-382) distinguishes inter-anchor vs reference-tag ranges by
+ * looking up tag_addr against the installation roster, not from anything on this wire
+ * shape. In tracking (CONFIG.phase == ANCHOR_LINK_PHASE_TRACKING) an anchor is always a
+ * DS-TWR responder and tag_addr is always a tracked tag's address, as documented above.
  *
  * A single anchor's own DS-TWR computation for a round always yields exactly
  * one AnchorRange (its own range to the tag) — current firmware always sets
@@ -406,8 +422,59 @@ ANCHOR_LINK_STATIC_ASSERT(
  *                                    §Sec; the Pi converts
  *                                    dtu = round(seconds / 15.65e-12) before
  *                                    sending, ADR-048 §6)
+ *     29      1    Phase             anchor_link_calibration_phase_t
+ *                                    (0=tracking, 1=calibration).  APPENDED in
+ *                                    v0.3 (UWB-379/380) — see below.  Composes
+ *                                    orthogonally with Positioning Mode and
+ *                                    Role: in tracking (phase=0) an anchor is
+ *                                    always a DS-TWR responder (per Role); in
+ *                                    calibration (phase=1) it must ALSO
+ *                                    initiate anchor<->anchor DS-TWR exchanges
+ *                                    (ADR-001 Phase-1, ADR-0042), regardless
+ *                                    of Role.
+ *     30      1    Tag Slot Count    Number of tag DS-TWR ranging rounds per
+ *                                    superframe (scales with registered tag
+ *                                    count, ADR-048 §2).  APPENDED in v0.4
+ *                                    (UWB-385) — see below.  Distinct from
+ *                                    Slot Count (offset 22), which in
+ *                                    ds_twr mode is the per-round ANCHOR
+ *                                    sub-slot count, not the tag-round count.
+ *     31      4    Base Reply Delay  LE uint32, DW1000 time units.  Nonzero
+ *                  (dtu)             base reply delay before the first anchor
+ *                                    RESPONSE sub-slot of a DS-TWR round —
+ *                                    the value the DS-TWR responder (UWB-384)
+ *                                    consumes; single-sourced here so the
+ *                                    coordinator and every responder agree
+ *                                    (was Kconfig
+ *                                    CONFIG_UWB_TWR_RESP_REPLY_DELAY_DTU).
+ *     35      4    Poll Airtime      LE uint32.  Airtime of the broadcast
+ *                  (dtu)             DS-TWR POLL frame.
+ *     39      4    Final Airtime     LE uint32.  Airtime of the broadcast
+ *                  (dtu)             DS-TWR FINAL frame.
  *   ------  -----
- *     29          Total payload size (this msg type), fixed
+ *     43          Total payload size (this msg type), fixed
+ *
+ * DS-TWR superframe schedule fields (offsets 30-42, v0.4, UWB-385): the
+ * DS-TWR coordinator (UWB-370) derives the runtime `ds_twr_round_schedule_t`
+ * from these fields plus the already-present Slot Count / Slot Duration /
+ * Guard Time (offsets 22-26), which in `ds_twr` mode carry ds_twr-specific
+ * meanings distinct from their `tdoa`-mode (TDMA tag-blink) meanings — see
+ * `contracts/anchor-link/README.md` §CONFIG for the full ds_twr-mode
+ * semantics and the round/superframe derivation formula. In brief:
+ *   - Slot Duration us (offset 23) = one anchor RESPONSE sub-slot duration.
+ *   - Slot Count (offset 22)       = anchor sub-slot count per round
+ *                                    (number of responders).
+ *   - Tag Slot Count (offset 30)   = tag ranging rounds per superframe.
+ *   round      = poll_airtime_dtu + base_reply_delay_dtu
+ *                + slot_count * slot_duration_us(dtu) + final_airtime_dtu
+ *                + guard_time_us(dtu)
+ *   superframe = tag_slot_count * round
+ *
+ * NOTE (coordination with UWB-383/UWB-385): fields were appended immediately
+ * after the Phase byte (offset 30+) in this additive MINOR bump. Do not
+ * insert fields before Tag Slot Count or between these four fields — offsets
+ * 0-29 (the stable v0.3 layout) and the struct member order through Phase
+ * are unchanged.
  * ========================================================================= */
 
 typedef enum {
@@ -432,6 +499,33 @@ typedef enum {
 
 #define ANCHOR_LINK_SESSION_ID_SIZE 16u /* RFC 4122 binary UUID */
 
+/**
+ * anchor_link_calibration_phase_t — CONFIG.phase (offset 29, appended in
+ * v0.3, UWB-379/380).
+ *
+ * Selects which operating phase this anchor is currently running, composing
+ * orthogonally with anchor_link_positioning_mode_t and anchor_link_role_t:
+ *
+ *   - ANCHOR_LINK_PHASE_TRACKING (default, 0): Phase-2 tracking (ADR-001).
+ *     The anchor is a DS-TWR responder only (ds_twr mode) or passively
+ *     RX-timestamps blinks (tdoa mode) — never initiates anchor<->anchor
+ *     exchanges. This is the behaviour anchor-link v0.1/v0.2 already
+ *     implicitly assumed; the field is appended so it is now explicit and
+ *     selectable rather than hardcoded.
+ *
+ *   - ANCHOR_LINK_PHASE_CALIBRATION (1): Phase-1 anchor calibration (ADR-001
+ *     Phase-1, ADR-0042). The anchor MUST ALSO initiate DS-TWR exchanges
+ *     against its peer anchors (in addition to responding to peers' and
+ *     reference tags' exchanges) — the anchor<->anchor ranging that builds
+ *     the constellation distance graph. Reuses ANCHOR_LINK_MSG_REPORT_DS_TWR
+ *     unchanged for the resulting ranges; see the calibration-phase reuse
+ *     note on anchor_link_report_ds_twr_payload_t above.
+ */
+typedef enum {
+    ANCHOR_LINK_PHASE_TRACKING    = 0x00u, /* ADR-001 Phase-2: responder/passive only */
+    ANCHOR_LINK_PHASE_CALIBRATION = 0x01u, /* ADR-001 Phase-1: also initiates anchor<->anchor DS-TWR */
+} anchor_link_calibration_phase_t;
+
 typedef struct {
     uint8_t positioning_mode;                    /* anchor_link_positioning_mode_t */
     uint8_t role;                                /* anchor_link_role_t */
@@ -443,12 +537,17 @@ typedef struct {
     uint8_t slot_duration_us[2];                  /* LE uint16 */
     uint8_t guard_time_us[2];                     /* LE uint16 */
     uint8_t antenna_delay_dtu[2];                 /* LE uint16, DW1000 time units */
+    uint8_t phase;                                /* anchor_link_calibration_phase_t — APPENDED v0.3 */
+    uint8_t tag_slot_count;                       /* tag DS-TWR rounds per superframe — APPENDED v0.4 */
+    uint8_t base_reply_delay_dtu[4];              /* LE uint32, DW1000 time units — APPENDED v0.4 */
+    uint8_t poll_airtime_dtu[4];                  /* LE uint32, DW1000 time units — APPENDED v0.4 */
+    uint8_t final_airtime_dtu[4];                 /* LE uint32, DW1000 time units — APPENDED v0.4 */
 } anchor_link_config_payload_t;
 
-#define ANCHOR_LINK_CONFIG_PAYLOAD_SIZE 29u
+#define ANCHOR_LINK_CONFIG_PAYLOAD_SIZE 43u
 
 ANCHOR_LINK_STATIC_ASSERT(sizeof(anchor_link_config_payload_t) == ANCHOR_LINK_CONFIG_PAYLOAD_SIZE,
-    "anchor_link_config_payload_t must be exactly 29 bytes");
+    "anchor_link_config_payload_t must be exactly 43 bytes");
 ANCHOR_LINK_STATIC_ASSERT(offsetof(anchor_link_config_payload_t, own_anchor_addr) == 2u,
     "own_anchor_addr must be at payload offset 2");
 ANCHOR_LINK_STATIC_ASSERT(offsetof(anchor_link_config_payload_t, flags) == 4u,
@@ -459,6 +558,16 @@ ANCHOR_LINK_STATIC_ASSERT(offsetof(anchor_link_config_payload_t, slot_idx) == 21
     "slot_idx must be at payload offset 21");
 ANCHOR_LINK_STATIC_ASSERT(offsetof(anchor_link_config_payload_t, antenna_delay_dtu) == 27u,
     "antenna_delay_dtu must be at payload offset 27");
+ANCHOR_LINK_STATIC_ASSERT(offsetof(anchor_link_config_payload_t, phase) == 29u,
+    "phase must be at payload offset 29 (appended after antenna_delay_dtu, v0.3)");
+ANCHOR_LINK_STATIC_ASSERT(offsetof(anchor_link_config_payload_t, tag_slot_count) == 30u,
+    "tag_slot_count must be at payload offset 30 (appended after phase, v0.4)");
+ANCHOR_LINK_STATIC_ASSERT(offsetof(anchor_link_config_payload_t, base_reply_delay_dtu) == 31u,
+    "base_reply_delay_dtu must be at payload offset 31 (v0.4)");
+ANCHOR_LINK_STATIC_ASSERT(offsetof(anchor_link_config_payload_t, poll_airtime_dtu) == 35u,
+    "poll_airtime_dtu must be at payload offset 35 (v0.4)");
+ANCHOR_LINK_STATIC_ASSERT(offsetof(anchor_link_config_payload_t, final_airtime_dtu) == 39u,
+    "final_airtime_dtu must be at payload offset 39 (v0.4)");
 
 /* =========================================================================
  * STATUS payload — ANCHOR_LINK_MSG_STATUS (0x20)
