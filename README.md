@@ -591,8 +591,31 @@ is already baked into every RX/TX timestamp by the DW1000 hardware once
 **quality** (`fp_index_db`/`rx_power_db`/`nlos_suspect`) is not computed yet —
 `REPORT_DS_TWR` is always sent with `quality_present = false`.
 
-**Still not wired:** the coordinator/scheduler (UWB-370, in progress in parallel)
-and the TDoA passive-RX path are later subissues.
+**UWB-381 scope (Phase-1 anchor calibration ranging role, ADR-001 Phase-1,
+ADR-0042, contracts/anchor-link v0.3):** selected via `CONFIG.phase ==
+ANCHOR_LINK_PHASE_CALIBRATION` (checked through the fail-safe gate
+`ds_twr_calibration_phase_is_active()` -- ANY unrecognized/other phase byte
+falls back to tracking behaviour). Unlike UWB-369's tracking responder (anchors
+only ever respond), `src/ds_twr_calibration.c` makes the anchor **initiate**
+anchor<->anchor DS-TWR exchanges in its own round-robin turn (reusing
+`drivers/dw1000/twr_initiator.c`'s TRACK_POLL/collect-RESPONSE/TRACK_FINAL
+sequencer, UWB-357, verbatim) **and** respond to peer-anchor/reference-tag
+POLLs (reusing `ds_twr_responder.c` unchanged, UWB-369) -- computing a per-pair
+range either way. Calibration ranges are reported on the **unchanged**
+`REPORT_DS_TWR`, with `tag_addr` = the exchange's initiator (a peer anchor or a
+reference tag, not necessarily a tracked tag) per contracts/anchor-link's
+calibration-phase field reinterpretation. Antenna delay is deliberately **NOT**
+applied to calibration ranges (ADR-0042 §1 -- the cloud solver estimates it
+from raw ranges): `apply_config()` programs the DW1000 antenna-delay registers
+with 0 (not the CONFIG-supplied `antenna_delay_dtu`) while calibration is
+active, via `ds_twr_calibration_antenna_delay_dtu()`. See
+`anchor_firmware/src/ds_twr_calibration.h` for the full design doc (round-robin
+sequencing rationale, reuse notes, on-hardware bring-up checklist).
+
+**Still not wired:** the TDoA passive-RX path is a later subissue. Reference-tag
+*initiator* firmware (the tag side of a calibration exchange against an anchor)
+is out of scope here -- this anchor only ever responds to a reference tag's
+POLL, identically to a peer anchor's.
 
 ### Build
 
@@ -674,7 +697,8 @@ uwb_tag_firmware/
 │   ├── image_health/           # ztest host suite for image_health_evaluate() (UWB-266)
 │   ├── ble_adv_policy/         # ztest host suite for ble_adv_policy_should_advertise() (UWB-320)
 │   ├── battery/                # ztest host suite for the battery conversion helpers (UWB-322)
-│   └── anchor_link_codec/      # ztest host suite for anchor_firmware's frame codec (UWB-368)
+│   ├── anchor_link_codec/      # ztest host suite for anchor_firmware's frame codec (UWB-368)
+│   └── ds_twr_calibration/     # ztest host suite for the Phase-1 calibration ranging role (UWB-381)
 ├── boards/
 │   └── nrf52dk_nrf52832.overlay  # DWM1001 SPI1/GPIO pin mapping for DW1000 + battery SAADC channel (UWB-322)
 ├── docs/
@@ -688,12 +712,16 @@ uwb_tag_firmware/
 │   ├── boards/
 │   │   └── nrf52dk_nrf52832.overlay  # same DW1000 SPI1 pin mapping as the tag app's overlay
 │   └── src/
-│       ├── main.c                # anchor main loop: DW1000 init, CONFIG apply, heartbeat -- no ranging yet
+│       ├── main.c                # anchor main loop: DW1000 init, CONFIG apply, heartbeat, tracking/calibration dispatch
 │       ├── anchor_link.h          # vendored contracts/anchor-link/anchor_link.h @ v0.4 (CONTRACTS_VERSION)
 │       ├── anchor_link_codec.h    # frame codec API (host-testable, tests/anchor_link_codec/)
 │       ├── anchor_link_codec.c    # pure encode/decode -- no Zephyr includes
 │       ├── anchor_link_uart.h     # UART transport API
-│       └── anchor_link_uart.c     # Zephyr-side interrupt-driven UART RX + framing (not unit tested)
+│       ├── anchor_link_uart.c     # Zephyr-side interrupt-driven UART RX + framing (not unit tested)
+│       ├── ds_twr_coordinator.h   # DS-TWR tracking schedule-beacon TX (UWB-370)
+│       ├── ds_twr_coordinator.c
+│       ├── ds_twr_calibration.h   # Phase-1 calibration ranging role -- initiate/respond dispatch (UWB-381)
+│       └── ds_twr_calibration.c
 └── README.md                   # this file
 ```
 
@@ -734,9 +762,14 @@ Upcoming additions (later subissues):
 - DS-TWR tracking responder exchange, anchor side (ADR-0048/ADR-0049, UWB-369)
   — **done**, see "Anchor role/target" above (UWB-369 scope),
   `drivers/dw1000/ds_twr_responder.{c,h}`, and `docs/anchor_bringup.md`'s
-  UWB-369 update. Coordinator/scheduler (UWB-370), TDoA passive-RX
-  timestamping, and the Pi-side reader (UWB-371, `FUNDAMENTALS_ANCHOR` repo,
-  built in parallel) are separate, not-yet-implemented follow-ons.
+  UWB-369 update.
+- DS-TWR coordinator/scheduler, schedule-beacon TX (ADR-0048, UWB-370) —
+  **done**, `anchor_firmware/src/ds_twr_coordinator.{c,h}`.
+- Phase-1 anchor calibration ranging role, anchor<->anchor DS-TWR (ADR-001
+  Phase-1, ADR-0042, UWB-381) — **done**, see "Anchor role/target" above
+  (UWB-381 scope) and `anchor_firmware/src/ds_twr_calibration.{c,h}`. TDoA
+  passive-RX timestamping and the Pi-side reader/republisher (UWB-371/382,
+  `FUNDAMENTALS_ANCHOR` repo) are separate, not-yet-implemented follow-ons.
 
 ---
 

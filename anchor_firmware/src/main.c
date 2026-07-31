@@ -50,6 +50,23 @@
  * anchor-link REPORT_DS_TWR and sent to the Pi (quality_present=false for
  * now).
  *
+ * Phase-1 calibration ranging role (UWB-381, ADR-001 Phase-1, ADR-0042,
+ * contracts/anchor-link v0.3 CONFIG.phase): when CONFIG.phase ==
+ * ANCHOR_LINK_PHASE_CALIBRATION (checked via ds_twr_calibration.h's
+ * ds_twr_calibration_phase_is_active() fail-safe gate -- ANY other/
+ * unrecognized phase byte is treated as tracking), each main-loop iteration
+ * instead runs one ds_twr_calibration_run_round() (src/ds_twr_calibration.c):
+ * this anchor either initiates an anchor<->anchor DS-TWR exchange in its own
+ * round-robin turn, or responds to a peer-anchor/reference-tag POLL exactly
+ * like the tracking responder. A completed responder-side exchange is
+ * reported the same way as tracking (REPORT_DS_TWR, quality_present=false),
+ * with contracts/anchor-link's calibration-phase field reinterpretation
+ * (tag_addr = the exchange's initiator, not necessarily a tracked tag).
+ * Antenna delay is deliberately NOT applied while calibration is active
+ * (ADR-0042 SS1, see apply_config() below and ds_twr_calibration.h's
+ * "Antenna delay" section) -- mutually exclusive with the ds_twr tracking
+ * dispatch above (a phase is either tracking or calibration, never both).
+ *
  * Explicitly NOT done here (later subissues, ADR-049):
  *   - TDoA passive-RX timestamping path / REPORT_TDOA is never sent.
  *   - Hub range-multilateration + tdoa/ds_twr mode switch (UWB-373, on the Pi).
@@ -75,6 +92,7 @@
 #include "anchor_link_uart.h"
 #include "deca_port.h"
 #include "ds_twr_config_schedule.h"
+#include "ds_twr_calibration.h"
 #include "ds_twr_coordinator.h"
 #include "ds_twr_responder.h"
 #include "dw1000_config.h"
@@ -129,12 +147,22 @@ static uint32_t ds_twr_dtu_to_ms_round(uint32_t dtu)
     return (uint32_t)ms;
 }
 
-/* Real "now" wiring for ds_twr_coordinator_config_t::now_get -- same pattern
- * samples/tag_join_track/src/main.c's real_now_get() already uses (see
- * dw1000_ranging.h's bring-up note: dwt_readsystimestamphi32() << 8 is the
- * documented way to obtain a 40-bit-range "now" reference for
- * dw1000_delayed_tx_time() outside of an RX event). */
-static uint64_t ds_twr_coordinator_now_get(void)
+/* Phase-1 calibration ranging role state (UWB-381) -- static storage
+ * duration zero-inits s_ds_twr_calibration_active to false, so the
+ * calibration dispatch is a safe no-op before the first CONFIG arrives (same
+ * convention as s_ds_twr_coordinator_active above). apply_config() below
+ * (re-)initialises it on every CONFIG. */
+static ds_twr_calibration_t s_ds_twr_calibration;
+static bool s_ds_twr_calibration_active;
+
+/* Real "now" wiring for {ds_twr_coordinator,twr_initiator}_config_t::now_get
+ * -- same pattern samples/tag_join_track/src/main.c's real_now_get() already
+ * uses (see dw1000_ranging.h's bring-up note: dwt_readsystimestamphi32() << 8
+ * is the documented way to obtain a 40-bit-range "now" reference for
+ * dw1000_delayed_tx_time() outside of an RX event). Shared by the DS-TWR
+ * coordinator schedule beacon (UWB-370) and the calibration role's initiator
+ * half (UWB-381) -- both need the identical DW1000 system-time read. */
+static uint64_t anchor_dw1000_now_get(void)
 {
     return (uint64_t)dwt_readsystimestamphi32() << 8;
 }
@@ -168,11 +196,22 @@ static ds_twr_response_slot_map_config_t current_ds_twr_slot_map_config(void)
 
 static void apply_config(const anchor_link_config_t *cfg)
 {
-    /* antenna_delay_dtu (ADR-049/contracts/anchor-link's CONFIG payload) is
-     * a single per-anchor value applied to both TX and RX, mirroring how
-     * calibration_anchor.antenna_delay (ADR-031) is a single stored value.
-     * dw1000_set_antenna_delay() programs both DW1000 registers. */
-    dw1000_set_antenna_delay(cfg->antenna_delay_dtu, cfg->antenna_delay_dtu);
+    /* Phase-1 calibration ranging (UWB-381, ADR-0042 SS1): calibration ranges
+     * must be reported UNCORRECTED, so antenna delay is suppressed (both
+     * registers programmed with 0) while CONFIG.phase == CALIBRATION,
+     * instead of the CONFIG-supplied antenna_delay_dtu tracking phase
+     * applies. ds_twr_calibration_antenna_delay_dtu() is the single,
+     * host-tested place this decision is made -- see ds_twr_calibration.h's
+     * "Antenna delay" section. Tracking phase (and any unrecognized phase
+     * byte, per the fail-safe) is unaffected: antenna_delay_dtu (ADR-049/
+     * contracts/anchor-link's CONFIG payload) is a single per-anchor value
+     * applied to both TX and RX, mirroring how calibration_anchor.antenna_delay
+     * (ADR-031) is a single stored value. dw1000_set_antenna_delay() programs
+     * both DW1000 registers. */
+    const uint16_t effective_antenna_delay_dtu =
+        ds_twr_calibration_antenna_delay_dtu(cfg->phase, cfg->antenna_delay_dtu);
+
+    dw1000_set_antenna_delay(effective_antenna_delay_dtu, effective_antenna_delay_dtu);
 
     s_config = *cfg;
     s_config_applied = true;
@@ -214,18 +253,44 @@ static void apply_config(const anchor_link_config_t *cfg)
         .is_coordinator = s_ds_twr_coordinator_active,
         .src_addr = cfg->own_anchor_addr,
         .period_dtu = CONFIG_UWB_DS_TWR_COORDINATOR_PERIOD_DTU,
-        .tx_antenna_delay_dtu = cfg->antenna_delay_dtu,
-        .now_get = ds_twr_coordinator_now_get,
+        .tx_antenna_delay_dtu = effective_antenna_delay_dtu,
+        .now_get = anchor_dw1000_now_get,
     };
     ds_twr_coordinator_init(&s_ds_twr_coordinator, &ds_twr_cfg);
 
+    /* Phase-1 calibration ranging role (UWB-381): active iff CONFIG.phase ==
+     * ANCHOR_LINK_PHASE_CALIBRATION, via the fail-safe gate
+     * ds_twr_calibration_phase_is_active() (any unrecognized/other phase
+     * byte -> false, tracking behaviour). Composes orthogonally with
+     * positioning_mode/role -- see anchor_link.h's anchor_link_calibration_phase_t
+     * doc: a calibration-phase anchor initiates against peers regardless of
+     * its role. Re-initialised on every CONFIG, same rationale as the
+     * coordinator above. */
+    s_ds_twr_calibration_active = ds_twr_calibration_phase_is_active(cfg->phase);
+
+    const ds_twr_calibration_config_t ds_twr_cal_cfg = {
+        .self_addr = cfg->own_anchor_addr,
+        .slot_idx = cfg->slot_idx,
+        .slot_count = cfg->slot_count,
+        .slot_map_config = current_ds_twr_slot_map_config(),
+        .initiator =
+            {
+                .now_get = anchor_dw1000_now_get,
+                .poll_tx_margin_dtu = CONFIG_UWB_DS_TWR_CALIBRATION_POLL_TX_MARGIN_DTU,
+                .final_delay_dtu = CONFIG_UWB_DS_TWR_CALIBRATION_FINAL_DELAY_DTU,
+                .response_timeout_us = CONFIG_UWB_DS_TWR_CALIBRATION_RESPONSE_TIMEOUT_US,
+                .expected_anchor_count = CONFIG_UWB_DS_TWR_CALIBRATION_EXPECTED_ANCHOR_COUNT,
+            },
+    };
+    ds_twr_calibration_init(&s_ds_twr_calibration, &ds_twr_cal_cfg);
+
     LOG_INF("CONFIG applied: mode=%u role=%u own_addr=0x%04X clock_master=%d "
-            "slot=%u/%u antenna_delay_dtu=%u session_active=%d ds_twr_coordinator=%d "
-            "ds_twr_schedule_valid=%d",
+            "slot=%u/%u antenna_delay_dtu=%u (effective=%u) phase=%u "
+            "session_active=%d ds_twr_coordinator=%d ds_twr_calibration=%d",
             cfg->positioning_mode, cfg->role, cfg->own_anchor_addr, cfg->clock_master,
             cfg->slot_idx, cfg->slot_count, cfg->antenna_delay_dtu,
-            session_id_is_active(cfg->session_id), s_ds_twr_coordinator_active,
-            s_ds_twr_round_schedule_valid);
+            effective_antenna_delay_dtu, cfg->phase, session_id_is_active(cfg->session_id),
+            s_ds_twr_coordinator_active, s_ds_twr_calibration_active);
 }
 
 static void handle_incoming_frames(void)
@@ -254,13 +319,22 @@ static void handle_incoming_frames(void)
     }
 }
 
-/* True iff the last-applied CONFIG selects an active ds_twr session this
- * anchor should be responding in -- shared by current_health_flags()'s
- * POSITIONING_ACTIVE bit and the main loop's dispatch hook below. */
+/* True iff the last-applied CONFIG selects an active ds_twr TRACKING session
+ * this anchor should be responding in -- shared by current_health_flags()'s
+ * POSITIONING_ACTIVE bit and the main loop's dispatch hook below.
+ *
+ * Explicitly excludes an active calibration phase (UWB-381) so the two
+ * dispatch hooks stay mutually exclusive -- a phase is either tracking or
+ * calibration, never both in the same main-loop iteration. Any unrecognized
+ * phase byte leaves s_ds_twr_calibration_active false (the fail-safe gate,
+ * ds_twr_calibration_phase_is_active()), so this function's behaviour is
+ * unchanged from before UWB-381 for every CONFIG that predates the phase
+ * field. */
 static bool ds_twr_session_active(void)
 {
     return s_config_applied && session_id_is_active(s_config.session_id) &&
-           s_config.positioning_mode == ANCHOR_LINK_POSITIONING_MODE_DS_TWR;
+           s_config.positioning_mode == ANCHOR_LINK_POSITIONING_MODE_DS_TWR &&
+           !s_ds_twr_calibration_active;
 }
 
 static uint8_t current_health_flags(void)
@@ -277,12 +351,14 @@ static uint8_t current_health_flags(void)
         flags |= ANCHOR_LINK_HEALTH_FLAG_ANTENNA_DELAY_SET;
     }
     /* POSITIONING_ACTIVE: this anchor is actively doing DS-TWR -- either its
-     * coordinator has broadcast >=1 schedule beacon (UWB-370) or its responder
-     * dispatch is running for an active ds_twr session (UWB-369). TDoA
+     * coordinator has broadcast >=1 schedule beacon (UWB-370), its responder
+     * dispatch is running for an active ds_twr tracking session (UWB-369), or
+     * its Phase-1 calibration ranging role is active (UWB-381). TDoA
      * passive-RX does not run yet. */
     if ((s_ds_twr_coordinator_active &&
          ds_twr_coordinator_transmit_count(&s_ds_twr_coordinator) > 0) ||
-        (s_dw1000_ok && ds_twr_session_active())) {
+        (s_dw1000_ok && ds_twr_session_active()) ||
+        (s_dw1000_ok && s_ds_twr_calibration_active)) {
         flags |= ANCHOR_LINK_HEALTH_FLAG_POSITIONING_ACTIVE;
     }
     return flags;
@@ -323,42 +399,33 @@ static void send_heartbeat(void)
 }
 
 /*
- * UWB-369 dispatch hook: one ds_twr_responder_run_once() attempt per main
- * loop iteration, gated on an active ds_twr CONFIG session. On a completed
- * round, forwards the range as a REPORT_DS_TWR (ANCHOR_LINK_MSG_REPORT_DS_TWR)
- * up to the Pi -- range_count is always 1 (this anchor's own range only, per
- * contracts/anchor-link's REPORT_DS_TWR doc: "a single anchor's own DS-TWR
- * computation for one ranging round always yields exactly one AnchorRange").
- * quality_present is always false here -- fp_index_db/rx_power_db are not
- * computed by ds_twr_responder.c yet (see its header's "Out of scope"
- * section).
+ * Shared REPORT_DS_TWR sender -- range_count is always 1 (this anchor's own
+ * range only, per contracts/anchor-link's REPORT_DS_TWR doc: "a single
+ * anchor's own DS-TWR computation for one ranging round always yields
+ * exactly one AnchorRange"), quality_present is always false (fp_index_db/
+ * rx_power_db are not computed anywhere in this firmware yet). Used by both
+ * the ds_twr TRACKING dispatch (UWB-369, run_ds_twr_round() below --
+ * tag_addr = the tracked tag) and the Phase-1 CALIBRATION dispatch (UWB-381,
+ * run_ds_twr_calibration_round() below -- tag_addr = the exchange's
+ * initiator, a peer anchor or reference tag, per contracts/anchor-link's
+ * calibration-phase field reinterpretation). The wire message is byte-
+ * identical either way -- only the caller-supplied tag_addr's real-world
+ * meaning differs.
  */
-static void run_ds_twr_round(void)
+static void send_report_ds_twr(uint16_t tag_addr, uint8_t exchange_seq, uint32_t range_mm,
+                                bool range_valid)
 {
-    const ds_twr_response_slot_map_config_t slot_map_config = current_ds_twr_slot_map_config();
-    ds_twr_responder_round_t round;
-    ds_twr_responder_status_t status = ds_twr_responder_run_once(
-        s_config.own_anchor_addr, s_config.slot_idx, &slot_map_config, &round);
-
-    if (status != DS_TWR_RESPONDER_ROUND_OK) {
-        /* DS_TWR_RESPONDER_NO_POLL is the common idle case (no tag currently
-         * ranging); every other non-OK status is already logged inside
-         * ds_twr_responder.c. Nothing to report to the Pi this attempt. */
-        return;
-    }
-
     anchor_link_range_entry_val_t entry = {
         .anchor_addr = s_config.own_anchor_addr,
-        .range_mm = round.range_mm,
+        .range_mm = range_mm,
         .quality_present = false,
         .nlos_present = false,
-        .valid = round.range_valid,
+        .valid = range_valid,
     };
     uint8_t payload[ANCHOR_LINK_REPORT_DS_TWR_PAYLOAD_SIZE(1)];
     size_t payload_len;
-    int ret = anchor_link_codec_encode_report_ds_twr(payload, sizeof(payload), round.tag_addr,
-                                                       (uint8_t)(round.round_seq & 0xFFU), &entry,
-                                                       1, &payload_len);
+    int ret = anchor_link_codec_encode_report_ds_twr(payload, sizeof(payload), tag_addr,
+                                                       exchange_seq, &entry, 1, &payload_len);
 
     if (ret != 0) {
         LOG_ERR("encode_report_ds_twr failed: %d", ret);
@@ -380,6 +447,58 @@ static void run_ds_twr_round(void)
     if (ret != 0) {
         LOG_ERR("anchor_link_uart_send_frame(REPORT_DS_TWR) failed: %d", ret);
     }
+}
+
+/*
+ * UWB-369 dispatch hook: one ds_twr_responder_run_once() attempt per main
+ * loop iteration, gated on an active ds_twr tracking CONFIG session. On a
+ * completed round, forwards the range via send_report_ds_twr() above.
+ */
+static void run_ds_twr_round(void)
+{
+    const ds_twr_response_slot_map_config_t slot_map_config = current_ds_twr_slot_map_config();
+    ds_twr_responder_round_t round;
+    ds_twr_responder_status_t status = ds_twr_responder_run_once(
+        s_config.own_anchor_addr, s_config.slot_idx, &slot_map_config, &round);
+
+    if (status != DS_TWR_RESPONDER_ROUND_OK) {
+        /* DS_TWR_RESPONDER_NO_POLL is the common idle case (no tag currently
+         * ranging); every other non-OK status is already logged inside
+         * ds_twr_responder.c. Nothing to report to the Pi this attempt. */
+        return;
+    }
+
+    send_report_ds_twr(round.tag_addr, (uint8_t)(round.round_seq & 0xFFU), round.range_mm,
+                        round.range_valid);
+}
+
+/*
+ * UWB-381 dispatch hook: one ds_twr_calibration_run_round() attempt per main
+ * loop iteration, gated on CONFIG.phase == ANCHOR_LINK_PHASE_CALIBRATION
+ * (s_ds_twr_calibration_active, set by apply_config() via the fail-safe gate
+ * ds_twr_calibration_phase_is_active()). Each call either initiates an
+ * anchor<->anchor exchange in this anchor's round-robin turn (no report --
+ * see ds_twr_calibration.h's "REPORT_DS_TWR" section) or responds to a
+ * peer-anchor/reference-tag POLL; a completed responder-side exchange is
+ * forwarded via send_report_ds_twr() above with initiator_addr as tag_addr
+ * (contracts/anchor-link's calibration-phase field reinterpretation).
+ */
+static void run_ds_twr_calibration_round(void)
+{
+    ds_twr_calibration_round_t round;
+    ds_twr_calibration_outcome_t outcome = ds_twr_calibration_run_round(&s_ds_twr_calibration,
+                                                                         &round);
+
+    if (outcome != DS_TWR_CALIBRATION_RESPONDED_RANGE) {
+        /* DS_TWR_CALIBRATION_INITIATED: this round ran as initiator -- no
+         * range on this side, see ds_twr_calibration.h. Every other outcome
+         * (idle/timeout/foreign frame/invalid args) is already logged inside
+         * ds_twr_calibration.c's callees. Nothing to report this attempt. */
+        return;
+    }
+
+    send_report_ds_twr(round.initiator_addr, (uint8_t)(round.round_seq & 0xFFU), round.range_mm,
+                        round.range_valid);
 }
 
 int main(void)
@@ -414,8 +533,14 @@ int main(void)
     while (1) {
         handle_incoming_frames();
 
+        /* Tracking (UWB-369) and Phase-1 calibration (UWB-381) dispatch are
+         * mutually exclusive -- ds_twr_session_active() explicitly excludes
+         * an active calibration phase, so at most one of these runs per
+         * loop iteration (see ds_twr_session_active()'s doc comment). */
         if (s_dw1000_ok && ds_twr_session_active()) {
             run_ds_twr_round();
+        } else if (s_dw1000_ok && s_ds_twr_calibration_active) {
+            run_ds_twr_calibration_round();
         }
 
         int64_t now_ms = k_uptime_get();
