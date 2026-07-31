@@ -185,6 +185,18 @@ static ds_twr_calibration_config_t make_default_cfg(uint16_t self_addr, uint8_t 
     cfg.slot_idx = slot_idx;
     cfg.slot_count = slot_count;
 
+    /* Mirrors main.c's current_ds_twr_slot_map_config() pre-CONFIG-schedule
+     * bring-up fallback (UWB-386): anchor_count = slot_count, reply-delay
+     * constants from the same CONFIG_UWB_DS_TWR_RESPONSE_* Kconfig values.
+     * Without this, ds_twr_responder_run_once() sees a zero-initialised
+     * slot_map_config (anchor_count == 0) and rejects every resp_slot_idx as
+     * out of range (DS_TWR_RESPONDER_INVALID_ARGS) before any RX -- see
+     * expected_response_t3() below, which independently builds the identical
+     * config to compute the expected T3. */
+    cfg.slot_map_config.anchor_count = slot_count;
+    cfg.slot_map_config.base_reply_delay_dtu = CONFIG_UWB_DS_TWR_RESPONSE_BASE_REPLY_DELAY_DTU;
+    cfg.slot_map_config.sub_slot_duration_dtu = CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU;
+
     cfg.initiator.now_get = stub_now_get;
     cfg.initiator.poll_tx_margin_dtu = 1000;
     cfg.initiator.final_delay_dtu = 200000;
