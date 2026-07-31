@@ -13,24 +13,22 @@
  *      antenna_delay_dtu to the DW1000 (dw1000_set_antenna_delay());
  *      periodically encode + send a STATUS/heartbeat frame.
  *
- * Scope (UWB-369, added on top): when CONFIG has been applied with
- * positioning_mode = ds_twr and an active session, each main-loop iteration
- * also runs one ds_twr_responder_run_once() attempt (drivers/dw1000/
- * ds_twr_responder.c) using this anchor's own_anchor_addr/slot_idx/
- * slot_count/slot_duration_us from the last-applied CONFIG. A completed round
- * with a range is encoded as an anchor-link REPORT_DS_TWR
- * (ANCHOR_LINK_MSG_REPORT_DS_TWR) and sent up to the Pi. This is a minimal
- * dispatch hook only -- round cadence / scheduling is the coordinator's job
- * (UWB-370, built in parallel in this same app).
+ * DS-TWR coordinator schedule beacon (UWB-370, ADR-048 Sec2/Sec7): when this
+ * anchor's CONFIG selects positioning_mode=DS_TWR and role=COORDINATOR, the
+ * main loop periodically calls ds_twr_coordinator_transmit()
+ * (src/ds_twr_coordinator.{h,c}) to broadcast the schedule beacon.
+ *
+ * DS-TWR responder exchange (UWB-369): when CONFIG has positioning_mode=ds_twr
+ * with an active session, each main-loop iteration also runs one
+ * ds_twr_responder_run_once() (drivers/dw1000/ds_twr_responder.c) using this
+ * anchor's own_anchor_addr/slot_idx/slot_count from the last-applied CONFIG; a
+ * completed round with a range is encoded as an anchor-link REPORT_DS_TWR and
+ * sent to the Pi (quality_present=false for now).
  *
  * Explicitly NOT done here (later subissues, ADR-049):
- *   - DS-TWR coordinator/scheduler (UWB-370) -- no schedule beacon is sent or
- *     awaited; this anchor just listens for whatever TRACK_POLL arrives.
  *   - TDoA passive-RX timestamping path / REPORT_TDOA is never sent.
- *   - Range quality (fp_index_db/rx_power_db/nlos_suspect) -- REPORT_DS_TWR
- *     is always sent with quality_present = false (see
- *     ds_twr_responder.h's "Out of scope" section).
- *
+ *   - Hub range-multilateration + tdoa/ds_twr mode switch (UWB-373, on the Pi).
+ *   - Range quality fields (fp_index_db/rx_power_db/nlos_suspect). *
  * Build:   west build -b nrf52dk_nrf52832 anchor_firmware
  * Flash:   west flash
  *
@@ -51,6 +49,7 @@
 #include "anchor_link_codec.h"
 #include "anchor_link_uart.h"
 #include "deca_port.h"
+#include "ds_twr_coordinator.h"
 #include "ds_twr_responder.h"
 #include "dw1000_config.h"
 
@@ -64,6 +63,24 @@ LOG_MODULE_REGISTER(anchor_main, LOG_LEVEL_INF);
 static bool s_dw1000_ok;
 static bool s_config_applied;
 static anchor_link_config_t s_config;
+
+/* DS-TWR coordinator state (UWB-370) -- static storage duration zero-inits
+ * s_ds_twr_coordinator.config.is_coordinator to false, so
+ * ds_twr_coordinator_transmit() is a safe no-op before the first CONFIG
+ * arrives (same "nothing runs until CONFIG_applied" convention as the rest
+ * of this file). apply_config() below (re-)initialises it on every CONFIG. */
+static ds_twr_coordinator_t s_ds_twr_coordinator;
+static bool s_ds_twr_coordinator_active;
+
+/* Real "now" wiring for ds_twr_coordinator_config_t::now_get -- same pattern
+ * samples/tag_join_track/src/main.c's real_now_get() already uses (see
+ * dw1000_ranging.h's bring-up note: dwt_readsystimestamphi32() << 8 is the
+ * documented way to obtain a 40-bit-range "now" reference for
+ * dw1000_delayed_tx_time() outside of an RX event). */
+static uint64_t ds_twr_coordinator_now_get(void)
+{
+    return (uint64_t)dwt_readsystimestamphi32() << 8;
+}
 
 static bool session_id_is_active(const uint8_t session_id[ANCHOR_LINK_SESSION_ID_SIZE])
 {
@@ -83,11 +100,31 @@ static void apply_config(const anchor_link_config_t *cfg)
     s_config = *cfg;
     s_config_applied = true;
 
+    /* DS-TWR coordinator (UWB-370): this anchor drives the schedule beacon
+     * iff CONFIG selects both ds_twr mode AND the coordinator role -- see
+     * anchor_link.h's anchor_link_role_t doc comment ("Main anchor: ...
+     * DS-TWR coordinator/scheduler + hub (ds_twr mode)"). Re-initialising
+     * on every CONFIG keeps this anchor's coordinator state consistent with
+     * whatever the Pi most recently pushed (e.g. a session
+     * start/reconfiguration, or a role/mode change). */
+    s_ds_twr_coordinator_active =
+        (cfg->positioning_mode == ANCHOR_LINK_POSITIONING_MODE_DS_TWR) &&
+        (cfg->role == ANCHOR_LINK_ROLE_COORDINATOR);
+
+    const ds_twr_coordinator_config_t ds_twr_cfg = {
+        .is_coordinator = s_ds_twr_coordinator_active,
+        .src_addr = cfg->own_anchor_addr,
+        .period_dtu = CONFIG_UWB_DS_TWR_COORDINATOR_PERIOD_DTU,
+        .tx_antenna_delay_dtu = cfg->antenna_delay_dtu,
+        .now_get = ds_twr_coordinator_now_get,
+    };
+    ds_twr_coordinator_init(&s_ds_twr_coordinator, &ds_twr_cfg);
+
     LOG_INF("CONFIG applied: mode=%u role=%u own_addr=0x%04X clock_master=%d "
-            "slot=%u/%u antenna_delay_dtu=%u session_active=%d",
+            "slot=%u/%u antenna_delay_dtu=%u session_active=%d ds_twr_coordinator=%d",
             cfg->positioning_mode, cfg->role, cfg->own_anchor_addr, cfg->clock_master,
             cfg->slot_idx, cfg->slot_count, cfg->antenna_delay_dtu,
-            session_id_is_active(cfg->session_id));
+            session_id_is_active(cfg->session_id), s_ds_twr_coordinator_active);
 }
 
 static void handle_incoming_frames(void)
@@ -138,9 +175,13 @@ static uint8_t current_health_flags(void)
     if (s_config_applied) {
         flags |= ANCHOR_LINK_HEALTH_FLAG_ANTENNA_DELAY_SET;
     }
-    if (s_dw1000_ok && ds_twr_session_active()) {
-        /* TDoA passive-RX is still UWB-370 scope -- POSITIONING_ACTIVE only
-         * reflects the ds_twr responder dispatch this ticket adds. */
+    /* POSITIONING_ACTIVE: this anchor is actively doing DS-TWR -- either its
+     * coordinator has broadcast >=1 schedule beacon (UWB-370) or its responder
+     * dispatch is running for an active ds_twr session (UWB-369). TDoA
+     * passive-RX does not run yet. */
+    if ((s_ds_twr_coordinator_active &&
+         ds_twr_coordinator_transmit_count(&s_ds_twr_coordinator) > 0) ||
+        (s_dw1000_ok && ds_twr_session_active())) {
         flags |= ANCHOR_LINK_HEALTH_FLAG_POSITIONING_ACTIVE;
     }
     return flags;
@@ -267,6 +308,7 @@ int main(void)
     }
 
     int64_t next_heartbeat_ms = k_uptime_get();
+    int64_t next_ds_twr_beacon_ms = k_uptime_get();
 
     while (1) {
         handle_incoming_frames();
@@ -280,6 +322,20 @@ int main(void)
         if (now_ms >= next_heartbeat_ms) {
             send_heartbeat();
             next_heartbeat_ms = now_ms + CONFIG_ANCHOR_LINK_HEARTBEAT_INTERVAL_MS;
+        }
+
+        /* DS-TWR coordinator schedule beacon (UWB-370) -- no-op when this
+         * anchor is not configured as ds_twr coordinator (see
+         * apply_config()/ds_twr_coordinator_transmit()'s own no-op path). */
+        if (now_ms >= next_ds_twr_beacon_ms) {
+            if (s_ds_twr_coordinator_active) {
+                int beacon_ret = ds_twr_coordinator_transmit(&s_ds_twr_coordinator);
+
+                if (beacon_ret != 0) {
+                    LOG_WRN("ds_twr_coordinator_transmit failed: %d", beacon_ret);
+                }
+            }
+            next_ds_twr_beacon_ms = now_ms + CONFIG_UWB_DS_TWR_COORDINATOR_BEACON_INTERVAL_MS;
         }
 
         k_sleep(K_MSEC(20));

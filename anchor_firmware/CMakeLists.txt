@@ -15,27 +15,30 @@ cmake_minimum_required(VERSION 3.20.0)
 #   deca_driver/            vendored Decawave register/device API
 #   port/deca_port.c         Zephyr SPI + GPIO port (strong defs)
 #   dw1000_config.c          PHY bring-up + antenna-delay set/get (CONFIG applies this)
-#   dw1000_ranging.c         RX-with-timestamp + scheduled TX primitives,
-#                            reused by ds_twr_responder.c (UWB-369)
+#   dw1000_ranging.c         RX-with-timestamp + scheduled TX primitives --
+#                            used by ds_twr_coordinator.c (UWB-370, schedule
+#                            beacon TX) and ds_twr_responder.c (UWB-369).
 #   uwb_twr_codec.c          uwb_ts_write40()/uwb_ts_read40() -- reused by
-#                            anchor_link_codec.c (REPORT_TDOA's rx_ts field)
-#                            and uwb_track_codec.c (DS-TWR tracking timestamps)
-#   uwb_slot_timing.c        TDMA slot-timing computation; uwb_slot_tx_time()
-#                            schedules ds_twr_responder.c's RESPONSE in this
-#                            anchor's CONFIG-provisioned sub-slot (UWB-369)
-#   uwb_track_codec.c        DS-TWR tracking frame build/parse codec, both tag
-#                            and anchor sides (UWB-357/UWB-369) -- only the
-#                            anchor-side functions (uwb_parse_track_poll() /
-#                            uwb_build_track_response() /
-#                            uwb_parse_track_final()) are actually called here
+#                            anchor_link_codec.c (REPORT_TDOA rx_ts),
+#                            ds_twr_coordinator.c (beacon master_tx_ts), and
+#                            uwb_track_codec.c (DS-TWR tracking timestamps).
+#   uwb_slot_timing.c        TDMA slot-timing; uwb_slot_tx_time() schedules
+#                            ds_twr_responder.c's RESPONSE in this anchor's
+#                            CONFIG-provisioned sub-slot (UWB-369).
+#   uwb_track_codec.c        DS-TWR tracking frame build/parse codec (tag +
+#                            anchor sides, UWB-357/UWB-369) -- only the
+#                            anchor-side parse/build functions are called here.
 #   ds_twr_responder.c       DS-TWR tracking responder state machine, anchor
-#                            side (UWB-369) -- RX POLL -> schedule RESPONSE in
-#                            this anchor's sub-slot -> RX FINAL -> compute range
+#                            side (UWB-369) -- RX POLL -> RESPONSE -> RX FINAL
+#                            -> compute range.
+#   ds_twr_response_slot_map.h  DS-TWR response sub-slot map (UWB-370, ported
+#                            from UWB-359) -- header-only; consumed by
+#                            ds_twr_round_schedule.h and the responder.
+#   ds_twr_round_schedule.c  DS-TWR coordinator-side tag-round / superframe
+#                            layout (UWB-370, ported from UWB-359) -- pure math.
 # twr_responder.c / twr_initiator.c / uwb_sync.c / uwb_join*.c / uwb_tracking.c
-# / uwb_standby.c are tag-role or calibration-exchange modules, deliberately
-# NOT compiled here -- out of this ticket's scope. Coordinator/scheduler
-# (round cadence, schedule beacon) is UWB-370, built in parallel.
-
+# / uwb_standby.c are tag-role or calibration modules, deliberately NOT compiled
+# here. The mode-switch hub is UWB-373 (on the Pi).
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(anchor_firmware VERSION 0.1.0)
 
@@ -53,6 +56,7 @@ target_sources(app PRIVATE
     src/main.c
     src/anchor_link_codec.c
     src/anchor_link_uart.c
+    src/ds_twr_coordinator.c
     ${DW1000_DIR}/deca_driver/deca_device.c
     ${DW1000_DIR}/deca_driver/deca_params_init.c
     ${DW1000_DIR}/port/deca_port.c   # strong SPI/GPIO port defs (no stub needed)
@@ -60,6 +64,7 @@ target_sources(app PRIVATE
     ${DW1000_DIR}/dw1000_ranging.c
     ${DW1000_DIR}/uwb_twr_codec.c
     ${DW1000_DIR}/uwb_slot_timing.c
+    ${DW1000_DIR}/ds_twr_round_schedule.c
     ${DW1000_DIR}/uwb_track_codec.c
     ${DW1000_DIR}/ds_twr_responder.c
 )
