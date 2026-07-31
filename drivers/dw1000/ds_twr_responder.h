@@ -27,18 +27,22 @@
  *   - dw1000_ranging.c's dw1000_rx() / dw1000_tx_at() / dw1000_delayed_tx_time()
  *     (UWB-231, reused unchanged from the tag's calibration responder).
  *   - ds_twr_response_slot_map.h's ds_twr_response_reply_delay_dtu()
- *     (UWB-370's shared coordinator/responder seam, consumed here since
- *     UWB-384) to schedule T3 in this anchor's response sub-slot:
- *     T3 = T2 + base_reply_delay_dtu + resp_slot_idx * sub_slot_duration_dtu
- *     (CONFIG_UWB_DS_TWR_RESPONSE_BASE_REPLY_DELAY_DTU /
- *     CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU). Prior to UWB-384
- *     this instead reused uwb_slot_timing.c's uwb_slot_tx_time() (the TDoA
- *     tag-blink TDMA formula, T3 = T2 + resp_slot_idx * slot_duration_dtu,
- *     no base delay) -- wrong on two counts: no base delay meant
- *     resp_slot_idx=0 scheduled T3 == T2 (already in the past by the time
- *     dw1000_tx_at() ran, an HPDWARN on real hardware), and slot_duration_dtu
- *     came from the ~500 us TDMA tag-slot stride instead of the coordinator's
- *     ~200 us response sub-slot spacing.
+ *     (UWB-370's shared coordinator/responder seam) to schedule T3 in this
+ *     anchor's response sub-slot:
+ *     T3 = T2 + base_reply_delay_dtu + resp_slot_idx * sub_slot_duration_dtu.
+ *     UWB-384 fixed this formula's shape (a nonzero base delay, the right
+ *     ~200 us anchor sub-slot spacing rather than the unrelated ~500 us TDMA
+ *     tag-slot stride uwb_slot_timing.c's uwb_slot_tx_time() previously
+ *     supplied); UWB-386 finished the job by sourcing base_reply_delay_dtu/
+ *     sub_slot_duration_dtu from the CALLER-supplied slot_map_config
+ *     parameter (anchor_firmware/src/ds_twr_config_schedule.c, built from
+ *     anchor-link CONFIG v0.4's schedule fields, UWB-385) instead of this
+ *     module's own Kconfig knobs -- see this function's doc comment on
+ *     @p slot_map_config for why: reading two independently-configured
+ *     Kconfig values here (as this module did through UWB-384/UWB-385) is
+ *     exactly the class of bug UWB-384 fixed once and could silently
+ *     reintroduce if the coordinator's notion of the schedule ever drifted
+ *     from this module's.
  *   - uwb_track_codec.c's anchor-side functions (UWB-369):
  *     uwb_parse_track_poll() / uwb_build_track_response() /
  *     uwb_parse_track_final().
@@ -118,6 +122,8 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+
+#include "ds_twr_response_slot_map.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -201,7 +207,7 @@ typedef struct {
  * @brief Run one DS-TWR tracking responder attempt.
  *
  * Sequence:
- *   1. Validate @p resp_slot_idx < @p anchor_count up front
+ *   1. Validate @p resp_slot_idx < @p slot_map_config->anchor_count up front
  *      (DS_TWR_RESPONDER_INVALID_ARGS if not).
  *   2. dw1000_rx() for a TRACK_POLL
  *      (CONFIG_UWB_DS_TWR_RESPONDER_POLL_TIMEOUT_US). Parses it with
@@ -209,11 +215,16 @@ typedef struct {
  *      TRACK_POLL is broadcast -- no destination-address check is needed
  *      (unlike the calibration exchange's unicast POLL).
  *   3. T2 = the POLL's RX timestamp; T3 = dw1000_delayed_tx_time(T2,
- *      ds_twr_response_reply_delay_dtu(slot_map_config, @p resp_slot_idx))
+ *      ds_twr_response_reply_delay_dtu(@p slot_map_config, @p resp_slot_idx))
  *      (ds_twr_response_slot_map.h) -- this anchor's provisioned response
- *      sub-slot offset from the POLL, built from @p anchor_count plus the
- *      CONFIG_UWB_DS_TWR_RESPONSE_BASE_REPLY_DELAY_DTU /
- *      CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU Kconfig values
+ *      sub-slot offset from the POLL, built ENTIRELY from the
+ *      caller-supplied @p slot_map_config (UWB-386: this is the shared
+ *      coordinator/responder single-source seam,
+ *      anchor_firmware/src/ds_twr_config_schedule.c -- this function no
+ *      longer reads CONFIG_UWB_DS_TWR_RESPONSE_BASE_REPLY_DELAY_DTU /
+ *      CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU itself; those
+ *      Kconfig values are now only the caller's pre-CONFIG-schedule bring-up
+ *      fallback -- see drivers/dw1000/Kconfig's updated doc comments)
  *      (ADR-048 SS"Exchange flow").
  *   4. Builds a RESPONSE (uwb_build_track_response(), echoing round_seq and
  *      embedding T2/T3/@p resp_slot_idx) and schedules it with
@@ -236,11 +247,18 @@ typedef struct {
  *                            anchor-link CONFIG's own_anchor_addr).
  * @param resp_slot_idx        This anchor's response sub-slot index within
  *                            the round, 0-based (from CONFIG's slot_idx).
- * @param anchor_count          Total response sub-slots this round / number of
- *                            provisioned anchor responders (from CONFIG's
- *                            slot_count); bounds @p resp_slot_idx and is
- *                            forwarded as
- *                            ds_twr_response_slot_map_config_t::anchor_count.
+ * @param slot_map_config       This installation's DS-TWR response sub-slot
+ *                            layout (ds_twr_response_slot_map.h) -- UWB-386:
+ *                            the caller MUST pass the identical struct the
+ *                            DS-TWR coordinator's ds_twr_round_schedule_t
+ *                            embeds for this same CONFIG
+ *                            (schedule.config.response_slot_map,
+ *                            anchor_firmware/src/ds_twr_config_schedule.h),
+ *                            so this anchor's own responder and whatever
+ *                            coordinator scheduled the round can never
+ *                            disagree (the UWB-384 bug class). Must not be
+ *                            NULL (DS_TWR_RESPONDER_INVALID_ARGS if it is).
+ *                            anchor_count bounds @p resp_slot_idx.
  * @param[out] out             Populated on DS_TWR_RESPONDER_ROUND_OK (and,
  *                            with tag_addr/round_seq only, on
  *                            DS_TWR_RESPONDER_NOT_HEARD). May be NULL if the
@@ -249,10 +267,10 @@ typedef struct {
  *
  * @return  See ds_twr_responder_status_t.
  */
-ds_twr_responder_status_t ds_twr_responder_run_once(uint16_t self_addr,
-                                                      uint8_t resp_slot_idx,
-                                                      uint8_t anchor_count,
-                                                      ds_twr_responder_round_t *out);
+ds_twr_responder_status_t ds_twr_responder_run_once(
+    uint16_t self_addr, uint8_t resp_slot_idx,
+    const ds_twr_response_slot_map_config_t *slot_map_config,
+    ds_twr_responder_round_t *out);
 
 /**
  * @brief Pure DS-TWR range computation from the six exchange timestamps.

@@ -121,6 +121,22 @@ typedef struct {
     uint16_t slot_duration_us;
     uint16_t guard_time_us;
     uint16_t antenna_delay_dtu;
+    uint8_t phase;                 /* anchor_link_calibration_phase_t -- appended v0.3 (UWB-379/380) */
+    /* DS-TWR superframe schedule fields -- appended v0.4 (UWB-385/UWB-386).
+     * Only meaningful when positioning_mode == ANCHOR_LINK_POSITIONING_MODE_DS_TWR
+     * -- see anchor_link.h's CONFIG payload doc block / README.md's
+     * "ds_twr-mode timing-field semantics" section for how these combine
+     * with slot_count/slot_duration_us to derive a round/superframe
+     * schedule. All-zero on a CONFIG from a gateway that has not yet been
+     * upgraded to populate them (UWB-387) -- callers MUST treat that as "no
+     * schedule available", not a valid zero-length schedule
+     * (ds_twr_round_schedule_create(), anchor_firmware/src/
+     * ds_twr_config_schedule.c, already rejects tag_slot_count == 0 for this
+     * reason). */
+    uint8_t tag_slot_count;
+    uint32_t base_reply_delay_dtu;
+    uint32_t poll_airtime_dtu;
+    uint32_t final_airtime_dtu;
 } anchor_link_config_t;
 
 /**
@@ -133,7 +149,7 @@ typedef struct {
  * @return  0 on success.
  * @return  -EINVAL     @p payload or @p out is NULL (unless @p payload_len == 0,
  *                      which is always rejected below anyway -- CONFIG is fixed-size).
- * @return  -EMSGSIZE   @p payload_len != ANCHOR_LINK_CONFIG_PAYLOAD_SIZE (29).
+ * @return  -EMSGSIZE   @p payload_len != ANCHOR_LINK_CONFIG_PAYLOAD_SIZE (43).
  */
 int anchor_link_codec_decode_config(const uint8_t *payload, uint16_t payload_len,
                                      anchor_link_config_t *out);

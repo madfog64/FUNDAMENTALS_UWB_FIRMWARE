@@ -689,7 +689,7 @@ uwb_tag_firmware/
 │   │   └── nrf52dk_nrf52832.overlay  # same DW1000 SPI1 pin mapping as the tag app's overlay
 │   └── src/
 │       ├── main.c                # anchor main loop: DW1000 init, CONFIG apply, heartbeat -- no ranging yet
-│       ├── anchor_link.h          # vendored contracts/anchor-link/anchor_link.h @ v0.2 (CONTRACTS_VERSION)
+│       ├── anchor_link.h          # vendored contracts/anchor-link/anchor_link.h @ v0.4 (CONTRACTS_VERSION)
 │       ├── anchor_link_codec.h    # frame codec API (host-testable, tests/anchor_link_codec/)
 │       ├── anchor_link_codec.c    # pure encode/decode -- no Zephyr includes
 │       ├── anchor_link_uart.h     # UART transport API

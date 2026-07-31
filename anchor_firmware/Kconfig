@@ -39,11 +39,12 @@ config UWB_DS_TWR_COORDINATOR_PERIOD_DTU
 	  look-ahead margin" section) passed as
 	  ds_twr_coordinator_config_t::period_dtu: how far ahead of "now"
 	  (coord->config.now_get()) each schedule-beacon delayed TX is
-	  scheduled. NOT (yet) the real DS-TWR superframe duration -- see
-	  ds_twr_round_schedule.h for the pure-math module that would derive
-	  that once CONFIG carries its inputs (tag_slot_count, poll/final
-	  airtime, guard); wiring the two together is future work, not this
-	  ticket.
+	  scheduled. This is NOT the DS-TWR superframe duration/cadence --
+	  see CONFIG_UWB_DS_TWR_COORDINATOR_BEACON_INTERVAL_MS below for that
+	  (UWB-386 derives the cadence from the CONFIG-sourced round schedule,
+	  ds_twr_round_schedule.h; this margin stays a flat Kconfig constant
+	  either way -- it is unrelated to how often the beacon fires, only to
+	  how far ahead of "now" each individual delayed TX is scheduled).
 
 	  Units: DW1000 time units (DTU). 1 DTU = 1 / (128 x 499.2 MHz)
 	  ~= 15.65 ps. There are exactly 63,897,600 DTU per millisecond.
@@ -56,20 +57,24 @@ config UWB_DS_TWR_COORDINATOR_PERIOD_DTU
 	  empirically tuned on real hardware.
 
 config UWB_DS_TWR_COORDINATOR_BEACON_INTERVAL_MS
-	int "DS-TWR coordinator: main-loop cadence for emitting the schedule beacon (ms)"
+	int "DS-TWR coordinator: PRE-CONFIG-SCHEDULE BRING-UP DEFAULT ONLY -- main-loop cadence for emitting the schedule beacon (ms)"
 	default 50
 	range 1 3600000
 	help
-	  How often src/main.c's main loop calls ds_twr_coordinator_transmit()
-	  when this anchor is configured as the DS-TWR coordinator
-	  (CONFIG positioning_mode=DS_TWR, role=COORDINATOR) -- the
-	  wall-clock (k_uptime_get()-based) equivalent of "the superframe
-	  cadence" this beacon is broadcast at (ADR-048 Sec2/Sec7).
+	  *** PRE-CONFIG-SCHEDULE BRING-UP DEFAULT ONLY -- NOT the production
+	  path (UWB-386). *** src/main.c derives the real beacon cadence from
+	  the CONFIG-sourced DS-TWR round schedule
+	  (ds_twr_round_schedule_superframe_duration_dtu(), built by
+	  src/ds_twr_config_schedule.c from anchor-link CONFIG v0.4's
+	  tag_slot_count/base_reply_delay_dtu/poll_airtime_dtu/
+	  final_airtime_dtu fields, UWB-385) whenever that schedule can be
+	  built. This Kconfig value is used ONLY as a fallback cadence before
+	  any CONFIG has been applied, or when the last-applied CONFIG's
+	  schedule fields are still all-zero (e.g. an all-zero-session-id
+	  living-room bring-up rig, or a Pi gateway not yet upgraded to
+	  populate them, UWB-387) -- see main.c's apply_config() and this
+	  file's top-of-file doc comment.
 
-	  Default 50 ms (~20 Hz): a placeholder empirical cadence, not yet
-	  derived from a real installation's DS-TWR round schedule
-	  (ds_twr_round_schedule.h's superframe_duration_dtu, which CONFIG
-	  does not yet carry enough fields to construct -- see that header's
-	  "not yet wired" note and ds_twr_coordinator.h's "period_dtu"
-	  section). Tune empirically once real DS-TWR tracking round timing
-	  (UWB-369, UWB-373) is measured on hardware.
+	  Default 50 ms (~20 Hz): a placeholder empirical bring-up cadence --
+	  tune empirically only for pre-CONFIG-schedule bring-up rigs; a real
+	  installation's cadence comes from CONFIG, not this value.

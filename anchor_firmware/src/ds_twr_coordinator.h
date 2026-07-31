@@ -61,22 +61,31 @@
  * pattern samples/tag_join_track/src/main.c already uses).
  *
  * -----------------------------------------------------------------------
- * period_dtu is a look-ahead margin, NOT (yet) the real superframe period
+ * period_dtu is a look-ahead margin, NOT the beacon cadence
  * -----------------------------------------------------------------------
  * cfg->period_dtu is how far ahead of "now" the delayed TX is scheduled on
  * each ds_twr_coordinator_transmit() call -- it must be large enough for
  * this firmware to compute + hand off the delayed TX before the scheduled
  * instant arrives (same role CONFIG_UWB_TWR_RESP_REPLY_DELAY_DTU plays for
- * the Phase-1 calibration responder), not the full superframe duration.
- * ds_twr_round_schedule.h's ds_twr_round_schedule_superframe_duration_dtu()
- * is the natural value to converge this on once CONFIG carries that
- * schedule's inputs (tag_slot_count, poll/final airtime, guard) -- NOT done
- * by this ticket (see ds_twr_round_schedule.h's own "not yet wired" note).
- * Until then, main.c drives ds_twr_coordinator_transmit() from a separate,
- * empirical wall-clock cadence (CONFIG_UWB_DS_TWR_COORDINATOR_BEACON_INTERVAL_MS)
- * and cfg->period_dtu (CONFIG_UWB_DS_TWR_COORDINATOR_PERIOD_DTU) is only the
- * per-call scheduling margin, mirroring how twr_initiator_config_t's
- * poll_tx_margin_dtu is a margin, not a cadence.
+ * the Phase-1 calibration responder), not the full superframe duration. It
+ * stays a flat Kconfig constant (CONFIG_UWB_DS_TWR_COORDINATOR_PERIOD_DTU)
+ * regardless of how the CADENCE (how often main.c calls this function) is
+ * derived -- see next paragraph.
+ *
+ * How often main.c actually calls ds_twr_coordinator_transmit() (the beacon
+ * cadence) is a SEPARATE concern this module does not own: as of UWB-386,
+ * main.c derives that cadence from ds_twr_round_schedule.h's
+ * ds_twr_round_schedule_superframe_duration_dtu() -- built from CONFIG's
+ * tag_slot_count/base_reply_delay_dtu/poll_airtime_dtu/final_airtime_dtu
+ * (anchor-link v0.4, UWB-385) via anchor_firmware/src/
+ * ds_twr_config_schedule.c, the SAME schedule the DS-TWR responder's
+ * RESPONSE reply-delay reads (single-source requirement, see that header's
+ * doc comment) -- falling back to the documented pre-CONFIG-schedule Kconfig
+ * bring-up default (CONFIG_UWB_DS_TWR_COORDINATOR_BEACON_INTERVAL_MS,
+ * drivers/dw1000/Kconfig) only before any usable CONFIG has been applied.
+ * This module itself is agnostic to which cadence source is driving its
+ * caller -- it just transmits once per call, mirroring how
+ * twr_initiator_config_t's poll_tx_margin_dtu is a margin, not a cadence.
  *
  * -----------------------------------------------------------------------
  * Antenna delay
@@ -99,8 +108,10 @@
  *   - The DS-TWR responder exchange itself (UWB-369, parallel).
  *   - Hub solve + mode switch (UWB-373).
  *   - TDoA clock-master discipline -- not run in ds_twr mode (ADR-048 §2).
- *   - Deriving period_dtu / the main-loop beacon cadence from
- *     ds_twr_round_schedule.h's real superframe duration (see above).
+ *   - Deriving the main-loop beacon cadence from
+ *     ds_twr_round_schedule.h's real superframe duration is done in
+ *     anchor_firmware/src/main.c (UWB-386), not in this module -- see
+ *     "period_dtu is a look-ahead margin, NOT the beacon cadence" above.
  *   - Any contracts/uwb wire change (e.g. a positioning_mode field so a TAG
  *     can discover ds_twr mode over the air) -- explicitly out of scope per
  *     UWB-370; this coordinator only broadcasts against the EXISTING v0.7
@@ -118,8 +129,11 @@
  *      positioning_mode=DS_TWR, role=COORDINATOR), PHY-configured via
  *      dw1000_configure().
  *   2. A second DWM1001 (or a logic analyser / spectrum capture) listening
- *      for UWB_FRAME_TYPE_SYNC broadcasts; confirm one arrives roughly
- *      every CONFIG_UWB_DS_TWR_COORDINATOR_BEACON_INTERVAL_MS.
+ *      for UWB_FRAME_TYPE_SYNC broadcasts; confirm one arrives roughly every
+ *      CONFIG's derived superframe cadence (or
+ *      CONFIG_UWB_DS_TWR_COORDINATOR_BEACON_INTERVAL_MS if bring-up against
+ *      this anchor has not yet applied a CONFIG with usable v0.4 schedule
+ *      fields -- see anchor_firmware/src/main.c's apply_config(), UWB-386).
  *   3. Confirm cycle_seq increments by 1 across consecutive beacons
  *      (accounting for the expected 16-bit wrap) -- e.g. via
  *      dw1000_sync_rx()/uwb_sync_parse() on the listening board, which

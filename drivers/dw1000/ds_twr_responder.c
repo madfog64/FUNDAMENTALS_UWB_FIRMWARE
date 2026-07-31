@@ -148,10 +148,10 @@ static uint8_t next_seq(void)
 /* ---------------------------------------------------------------------------
  * ds_twr_responder_run_once
  * --------------------------------------------------------------------------- */
-ds_twr_responder_status_t ds_twr_responder_run_once(uint16_t self_addr,
-                                                      uint8_t resp_slot_idx,
-                                                      uint8_t anchor_count,
-                                                      ds_twr_responder_round_t *out)
+ds_twr_responder_status_t ds_twr_responder_run_once(
+    uint16_t self_addr, uint8_t resp_slot_idx,
+    const ds_twr_response_slot_map_config_t *slot_map_config,
+    ds_twr_responder_round_t *out)
 {
     uint8_t rx_buf[DS_TWR_RESPONDER_RX_BUF_SIZE];
     uint16_t len;
@@ -178,9 +178,14 @@ ds_twr_responder_status_t ds_twr_responder_run_once(uint16_t self_addr,
         memset(out, 0, sizeof(*out));
     }
 
-    if (resp_slot_idx >= anchor_count) {
+    if (slot_map_config == NULL) {
+        LOG_ERR("ds_twr_responder_run_once(): slot_map_config is NULL");
+        return DS_TWR_RESPONDER_INVALID_ARGS;
+    }
+
+    if (resp_slot_idx >= slot_map_config->anchor_count) {
         LOG_ERR("ds_twr_responder_run_once(): resp_slot_idx %u >= anchor_count %u",
-                (unsigned)resp_slot_idx, (unsigned)anchor_count);
+                (unsigned)resp_slot_idx, (unsigned)slot_map_config->anchor_count);
         return DS_TWR_RESPONDER_INVALID_ARGS;
     }
 
@@ -206,25 +211,23 @@ ds_twr_responder_status_t ds_twr_responder_run_once(uint16_t self_addr,
      * T3 = T2 + ds_twr_response_reply_delay_dtu(slot_map_config,
      * resp_slot_idx) (ds_twr_response_slot_map.h, UWB-370's shared
      * coordinator/responder seam) -- exactly the "T3 = T2 + reply_delay_dtu"
-     * rule uwb_frames.h documents, with a nonzero base_reply_delay_dtu floor
-     * (CONFIG_UWB_DS_TWR_RESPONSE_BASE_REPLY_DELAY_DTU, ~2 ms, same role as
-     * the Phase-1 calibration responder's CONFIG_UWB_TWR_RESP_REPLY_DELAY_DTU)
-     * PLUS this anchor's provisioned response sub-slot offset within it
-     * (CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU, ~200 us,
-     * matching whatever the DS-TWR coordinator/scheduler uses for the same
-     * installation) -- multiple anchors must not collide in the same round,
-     * and resp_slot_idx=0 must not schedule a TX at (or before) "now". Using
-     * uwb_slot_timing.h's TDMA tag-blink stride here (as this module used to)
-     * was UWB-384's bug: it has no base delay at all, and its stride is the
-     * unrelated ~500 us tag-slot cadence, not this installation's ~200 us
-     * anchor response sub-slot spacing. */
-    const ds_twr_response_slot_map_config_t slot_map_config = {
-        .anchor_count = anchor_count,
-        .base_reply_delay_dtu = CONFIG_UWB_DS_TWR_RESPONSE_BASE_REPLY_DELAY_DTU,
-        .sub_slot_duration_dtu = CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU,
-    };
-
-    t3 = dw1000_delayed_tx_time(t2, ds_twr_response_reply_delay_dtu(&slot_map_config,
+     * rule uwb_frames.h documents. base_reply_delay_dtu/sub_slot_duration_dtu
+     * come ENTIRELY from the caller-supplied @p slot_map_config (UWB-386) --
+     * this anchor's provisioned response sub-slot offset within it -- rather
+     * than this module's own Kconfig knobs (as it did through UWB-384): the
+     * caller (anchor_firmware/src/main.c) is responsible for handing this
+     * function the SAME ds_twr_response_slot_map_config_t the DS-TWR
+     * coordinator's round schedule embeds for this installation
+     * (anchor_firmware/src/ds_twr_config_schedule.h), so multiple anchors
+     * can never collide in the same round by disagreeing about the schedule.
+     * resp_slot_idx=0 must not schedule a TX at (or before) "now" -- this
+     * relies on the caller's slot_map_config having a nonzero
+     * base_reply_delay_dtu, same requirement UWB-384 established. Using
+     * uwb_slot_timing.h's TDMA tag-blink stride here (as this module used to,
+     * pre-UWB-384) was the original bug: it has no base delay at all, and its
+     * stride is the unrelated ~500 us tag-slot cadence, not this
+     * installation's ~200 us anchor response sub-slot spacing. */
+    t3 = dw1000_delayed_tx_time(t2, ds_twr_response_reply_delay_dtu(slot_map_config,
                                                                      resp_slot_idx));
 
     resp_len = uwb_build_track_response(resp_buf, tag_addr, self_addr, next_seq(),

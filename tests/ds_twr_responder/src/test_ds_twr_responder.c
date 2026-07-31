@@ -1,7 +1,8 @@
 /*! ----------------------------------------------------------------------------
  * @file    test_ds_twr_responder.c
  * @brief   ztest suite: DS-TWR tracking responder state machine, anchor side
- *          (UWB-369, RESPONSE reply-delay schedule fixed by UWB-384)
+ *          (UWB-369, RESPONSE reply-delay schedule fixed by UWB-384,
+ *          single-sourced from a caller-supplied slot_map_config by UWB-386)
  *
  * Platform: unit_testing (native-hosted, no Zephyr kernel, no real SPI).
  * Compiles the real ds_twr_responder.c + dw1000_ranging.c (UWB-231) +
@@ -17,8 +18,12 @@
  *     TRACK_FINAL -> T1/T5 extracted, this anchor's T4 located, T6 captured,
  *     ds_twr_range_mm() applied -- range matches a hand-calc fixture.
  *   - out == NULL does not crash the happy path.
- *   - resp_slot_idx >= anchor_count -> DS_TWR_RESPONDER_INVALID_ARGS, no RX
- *     attempted.
+ *   - resp_slot_idx >= slot_map_config->anchor_count ->
+ *     DS_TWR_RESPONDER_INVALID_ARGS, no RX attempted.
+ *   - slot_map_config == NULL -> DS_TWR_RESPONDER_INVALID_ARGS, no RX
+ *     attempted (UWB-386: this module no longer builds its own slot map from
+ *     Kconfig, so a NULL caller-supplied config is now a distinct failure
+ *     mode from an out-of-range resp_slot_idx).
  *   - No POLL heard (timeout) -> DS_TWR_RESPONDER_NO_POLL, no RESPONSE built.
  *   - Malformed/wrong-frame-type frame while waiting for POLL ->
  *     DS_TWR_RESPONDER_FOREIGN_FRAME.
@@ -79,22 +84,36 @@ static uint16_t local_read_le16(const uint8_t *p)
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
-/* Mirrors ds_twr_responder.c's internal slot_map_config construction (the
+/* Test-suite equivalent of main.c's current_ds_twr_slot_map_config() bring-up
+ * fallback (UWB-386): since UWB-386, ds_twr_responder_run_once() no longer
+ * builds this itself from Kconfig -- the CALLER (anchor_firmware/src/main.c
+ * in production, this suite in tests) is responsible for supplying it. The
  * CONFIG_UWB_DS_TWR_RESPONSE_BASE_REPLY_DELAY_DTU /
  * CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU compile definitions this
- * suite's CMakeLists.txt injects) so tests can independently compute the
- * exact T3 the production code will schedule via the shared
- * ds_twr_response_reply_delay_dtu() formula (ds_twr_response_slot_map.h,
- * UWB-370), without hardcoding a value that would silently drift if either
- * constant ever changed. */
-static uint64_t expected_response_tx_time(uint64_t t2, uint8_t resp_slot_idx,
-                                           uint8_t anchor_count)
+ * suite's CMakeLists.txt injects are exactly the documented pre-CONFIG-
+ * schedule bring-up defaults (drivers/dw1000/Kconfig) -- used here as a
+ * stand-in for a CONFIG-derived ds_twr_round_schedule_t (which lives in
+ * anchor_firmware/, not this driver-level test), so this suite can keep
+ * exercising ds_twr_responder.c in isolation. */
+static ds_twr_response_slot_map_config_t make_slot_map_config(uint8_t anchor_count)
 {
     const ds_twr_response_slot_map_config_t config = {
         .anchor_count = anchor_count,
         .base_reply_delay_dtu = CONFIG_UWB_DS_TWR_RESPONSE_BASE_REPLY_DELAY_DTU,
         .sub_slot_duration_dtu = CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU,
     };
+
+    return config;
+}
+
+/* Computes the exact T3 the production code will schedule via the shared
+ * ds_twr_response_reply_delay_dtu() formula (ds_twr_response_slot_map.h,
+ * UWB-370), without hardcoding a value that would silently drift if either
+ * constant ever changed. */
+static uint64_t expected_response_tx_time(uint64_t t2, uint8_t resp_slot_idx,
+                                           uint8_t anchor_count)
+{
+    const ds_twr_response_slot_map_config_t config = make_slot_map_config(anchor_count);
 
     return dw1000_delayed_tx_time(t2, ds_twr_response_reply_delay_dtu(&config, resp_slot_idx));
 }
@@ -158,9 +177,10 @@ ZTEST(ds_twr_responder, test_full_round_builds_response_and_computes_range)
     uwb_build_track_final(final_buf, tag_addr, 0x02, round_seq, t1, t5, responses, 1);
     push_good_frame(final_buf, sizeof(final_buf), t6);
 
+    const ds_twr_response_slot_map_config_t slot_map_config = make_slot_map_config(anchor_count);
     ds_twr_responder_round_t out;
     ds_twr_responder_status_t status =
-        ds_twr_responder_run_once(self_addr, resp_slot_idx, anchor_count, &out);
+        ds_twr_responder_run_once(self_addr, resp_slot_idx, &slot_map_config, &out);
 
     zassert_equal(status, DS_TWR_RESPONDER_ROUND_OK,
         "expected DS_TWR_RESPONDER_ROUND_OK, got %d", (int)status);
@@ -256,8 +276,9 @@ ZTEST(ds_twr_responder, test_full_round_with_null_out_does_not_crash)
                            responses, 1);
     push_good_frame(final_buf, sizeof(final_buf), t3 + 400ULL);
 
+    const ds_twr_response_slot_map_config_t slot_map_config = make_slot_map_config(anchor_count);
     ds_twr_responder_status_t status =
-        ds_twr_responder_run_once(self_addr, resp_slot_idx, anchor_count, NULL);
+        ds_twr_responder_run_once(self_addr, resp_slot_idx, &slot_map_config, NULL);
 
     zassert_equal(status, DS_TWR_RESPONDER_ROUND_OK,
         "expected DS_TWR_RESPONDER_ROUND_OK with out=NULL, got %d", (int)status);
@@ -268,13 +289,29 @@ ZTEST(ds_twr_responder, test_full_round_with_null_out_does_not_crash)
  * --------------------------------------------------------------------------- */
 ZTEST(ds_twr_responder, test_invalid_slot_idx_rejected_before_any_rx)
 {
+    const ds_twr_response_slot_map_config_t slot_map_config = make_slot_map_config(4);
     ds_twr_responder_round_t out;
-    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 4, 4, &out);
+    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 4, &slot_map_config, &out);
 
     zassert_equal(status, DS_TWR_RESPONDER_INVALID_ARGS,
         "expected DS_TWR_RESPONDER_INVALID_ARGS, got %d", (int)status);
     zassert_equal(mock_rxenable_state.called, 0,
         "no RX should be attempted for an invalid slot configuration; got %d",
+        mock_rxenable_state.called);
+}
+
+/* Also exercise the NULL slot_map_config guard (UWB-386): a caller bug (or
+ * an unpopulated schedule) must not crash the responder. */
+ZTEST(ds_twr_responder, test_null_slot_map_config_rejected_before_any_rx)
+{
+    ds_twr_responder_round_t out;
+    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 0, NULL, &out);
+
+    zassert_equal(status, DS_TWR_RESPONDER_INVALID_ARGS,
+        "expected DS_TWR_RESPONDER_INVALID_ARGS for a NULL slot_map_config, got %d",
+        (int)status);
+    zassert_equal(mock_rxenable_state.called, 0,
+        "no RX should be attempted for a NULL slot_map_config; got %d",
         mock_rxenable_state.called);
 }
 
@@ -285,8 +322,9 @@ ZTEST(ds_twr_responder, test_no_poll_returns_no_poll_and_does_not_tx)
 {
     /* No RX events pushed -- dwt_rxenable()'s first call falls through to
      * the mock's default frame-wait-timeout event. */
+    const ds_twr_response_slot_map_config_t slot_map_config = make_slot_map_config(4);
     ds_twr_responder_round_t out;
-    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 0, 4, &out);
+    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 0, &slot_map_config, &out);
 
     zassert_equal(status, DS_TWR_RESPONDER_NO_POLL,
         "expected DS_TWR_RESPONDER_NO_POLL, got %d", (int)status);
@@ -316,7 +354,8 @@ ZTEST(ds_twr_responder, test_wrong_frame_type_while_waiting_for_poll_is_foreign_
     poll_buf[UWB_OFF_FRAME_TYPE] = (uint8_t)UWB_FRAME_TYPE_TRACK_RESPONSE;
     push_good_frame(poll_buf, sizeof(poll_buf), 12345ULL);
 
-    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 0, 4, NULL);
+    const ds_twr_response_slot_map_config_t slot_map_config = make_slot_map_config(4);
+    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 0, &slot_map_config, NULL);
 
     zassert_equal(status, DS_TWR_RESPONDER_FOREIGN_FRAME,
         "expected DS_TWR_RESPONDER_FOREIGN_FRAME for a malformed POLL, got %d",
@@ -338,7 +377,8 @@ ZTEST(ds_twr_responder, test_response_tx_failure_aborts_without_waiting_for_fina
 
     mock_starttx_state.return_value = DWT_ERROR;
 
-    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 0, 4, NULL);
+    const ds_twr_response_slot_map_config_t slot_map_config = make_slot_map_config(4);
+    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 0, &slot_map_config, NULL);
 
     zassert_equal(status, DS_TWR_RESPONDER_TX_ERROR,
         "expected DS_TWR_RESPONDER_TX_ERROR, got %d", (int)status);
@@ -362,7 +402,8 @@ ZTEST(ds_twr_responder, test_no_final_after_response_returns_no_final)
     /* No second event pushed -- the FINAL-wait dw1000_rx() call falls
      * through to the mock's default frame-wait-timeout event. */
 
-    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 0, 4, NULL);
+    const ds_twr_response_slot_map_config_t slot_map_config = make_slot_map_config(4);
+    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 0, &slot_map_config, NULL);
 
     zassert_equal(status, DS_TWR_RESPONDER_NO_FINAL,
         "expected DS_TWR_RESPONDER_NO_FINAL, got %d", (int)status);
@@ -399,8 +440,9 @@ ZTEST(ds_twr_responder, test_final_round_mismatch_is_ignored)
                            responses, 1);
     push_good_frame(final_buf, sizeof(final_buf), 40ULL);
 
+    const ds_twr_response_slot_map_config_t slot_map_config = make_slot_map_config(4);
     ds_twr_responder_status_t status =
-        ds_twr_responder_run_once(self_addr, 0, 4, NULL);
+        ds_twr_responder_run_once(self_addr, 0, &slot_map_config, NULL);
 
     zassert_equal(status, DS_TWR_RESPONDER_FINAL_ROUND_MISMATCH,
         "expected DS_TWR_RESPONDER_FINAL_ROUND_MISMATCH, got %d", (int)status);
@@ -430,9 +472,10 @@ ZTEST(ds_twr_responder, test_final_without_self_entry_is_not_heard)
     uwb_build_track_final(final_buf, tag_addr, 0x02, round_seq, 10ULL, 30ULL, responses, 1);
     push_good_frame(final_buf, sizeof(final_buf), 40ULL);
 
+    const ds_twr_response_slot_map_config_t slot_map_config = make_slot_map_config(4);
     ds_twr_responder_round_t out;
     ds_twr_responder_status_t status =
-        ds_twr_responder_run_once(self_addr, 0, 4, &out);
+        ds_twr_responder_run_once(self_addr, 0, &slot_map_config, &out);
 
     zassert_equal(status, DS_TWR_RESPONDER_NOT_HEARD,
         "expected DS_TWR_RESPONDER_NOT_HEARD, got %d", (int)status);
@@ -480,8 +523,10 @@ ZTEST(ds_twr_responder, test_response_reply_delay_incorporates_resp_slot_idx_via
          * RESPONSE, so let the FINAL wait time out (DS_TWR_RESPONDER_NO_FINAL
          * is expected and fine here). */
 
+        const ds_twr_response_slot_map_config_t slot_map_config =
+            make_slot_map_config(anchor_count);
         ds_twr_responder_status_t status =
-            ds_twr_responder_run_once(self_addr, resp_slot_idx, anchor_count, NULL);
+            ds_twr_responder_run_once(self_addr, resp_slot_idx, &slot_map_config, NULL);
 
         zassert_equal(status, DS_TWR_RESPONDER_NO_FINAL,
             "expected DS_TWR_RESPONDER_NO_FINAL (RESPONSE sent, no FINAL "
@@ -506,8 +551,10 @@ ZTEST(ds_twr_responder, test_response_reply_delay_incorporates_resp_slot_idx_via
         uwb_build_track_poll(poll_buf, tag_addr, 0x01, round_seq);
         push_good_frame(poll_buf, sizeof(poll_buf), t2);
 
+        const ds_twr_response_slot_map_config_t slot_map_config =
+            make_slot_map_config(anchor_count);
         ds_twr_responder_status_t status =
-            ds_twr_responder_run_once(self_addr, resp_slot_idx, anchor_count, NULL);
+            ds_twr_responder_run_once(self_addr, resp_slot_idx, &slot_map_config, NULL);
 
         zassert_equal(status, DS_TWR_RESPONDER_NO_FINAL,
             "expected DS_TWR_RESPONDER_NO_FINAL (RESPONSE sent, no FINAL "
