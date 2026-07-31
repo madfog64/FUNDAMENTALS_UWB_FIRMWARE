@@ -26,9 +26,19 @@
  * ds_twr_responder_run_once() composes:
  *   - dw1000_ranging.c's dw1000_rx() / dw1000_tx_at() / dw1000_delayed_tx_time()
  *     (UWB-231, reused unchanged from the tag's calibration responder).
- *   - uwb_slot_timing.c's uwb_slot_tx_time() (UWB-251, reused unchanged from
- *     the TDoA tag blink path) to schedule T3 in this anchor's response
- *     sub-slot: T3 = T2 + resp_slot_idx * slot_duration_dtu.
+ *   - ds_twr_response_slot_map.h's ds_twr_response_reply_delay_dtu()
+ *     (UWB-370's shared coordinator/responder seam, consumed here since
+ *     UWB-384) to schedule T3 in this anchor's response sub-slot:
+ *     T3 = T2 + base_reply_delay_dtu + resp_slot_idx * sub_slot_duration_dtu
+ *     (CONFIG_UWB_DS_TWR_RESPONSE_BASE_REPLY_DELAY_DTU /
+ *     CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU). Prior to UWB-384
+ *     this instead reused uwb_slot_timing.c's uwb_slot_tx_time() (the TDoA
+ *     tag-blink TDMA formula, T3 = T2 + resp_slot_idx * slot_duration_dtu,
+ *     no base delay) -- wrong on two counts: no base delay meant
+ *     resp_slot_idx=0 scheduled T3 == T2 (already in the past by the time
+ *     dw1000_tx_at() ran, an HPDWARN on real hardware), and slot_duration_dtu
+ *     came from the ~500 us TDMA tag-slot stride instead of the coordinator's
+ *     ~200 us response sub-slot spacing.
  *   - uwb_track_codec.c's anchor-side functions (UWB-369):
  *     uwb_parse_track_poll() / uwb_build_track_response() /
  *     uwb_parse_track_final().
@@ -83,7 +93,7 @@
  *      antenna delay applied via dw1000_set_antenna_delay() (or an
  *      anchor-link CONFIG frame carrying a known antenna_delay_dtu).
  *   2. Board A ("anchor"): run ds_twr_responder_run_once() in a loop with a
- *      known self_addr / resp_slot_idx / slot_count / slot_duration_us.
+ *      known self_addr / resp_slot_idx / anchor_count.
  *   3. Board B ("tag" / DS-TWR initiator): run twr_initiator_run_round()
  *      (drivers/dw1000/twr_initiator.c, UWB-357) addressed so Board A is one
  *      of its expected responders.
@@ -129,7 +139,7 @@ typedef enum {
      *  non-negative) range. */
     DS_TWR_RESPONDER_ROUND_OK = 0,
 
-    /** @p resp_slot_idx >= @p slot_count -- a provisioning error (bad
+    /** @p resp_slot_idx >= @p anchor_count -- a provisioning error (bad
      *  anchor-link CONFIG), checked up front before any RX/TX is attempted. */
     DS_TWR_RESPONDER_INVALID_ARGS,
 
@@ -143,10 +153,9 @@ typedef enum {
      *  on the next call. */
     DS_TWR_RESPONDER_FOREIGN_FRAME,
 
-    /** A valid POLL was received, but scheduling/sending the RESPONSE failed
-     *  -- either uwb_slot_tx_time() rejected resp_slot_idx/slot_duration_us
-     *  (config problem) or dw1000_tx_at() missed the scheduled slot
-     *  (HPDWARN). Exchange aborted; re-armed on the next call. */
+    /** A valid POLL was received, but sending the RESPONSE failed --
+     *  dw1000_tx_at() missed the scheduled slot (HPDWARN). Exchange aborted;
+     *  re-armed on the next call. */
     DS_TWR_RESPONDER_TX_ERROR,
 
     /** The RESPONSE was sent but no valid TRACK_FINAL was heard before the
@@ -192,17 +201,20 @@ typedef struct {
  * @brief Run one DS-TWR tracking responder attempt.
  *
  * Sequence:
- *   1. Validate @p resp_slot_idx < @p slot_count up front
+ *   1. Validate @p resp_slot_idx < @p anchor_count up front
  *      (DS_TWR_RESPONDER_INVALID_ARGS if not).
  *   2. dw1000_rx() for a TRACK_POLL
  *      (CONFIG_UWB_DS_TWR_RESPONDER_POLL_TIMEOUT_US). Parses it with
  *      uwb_parse_track_poll() to recover the tag's address and round_seq.
  *      TRACK_POLL is broadcast -- no destination-address check is needed
  *      (unlike the calibration exchange's unicast POLL).
- *   3. T2 = the POLL's RX timestamp; T3 = uwb_slot_tx_time(T2,
- *      @p resp_slot_idx, slot_duration_dtu, @p slot_count) -- this anchor's
- *      provisioned response sub-slot offset from the POLL (@p
- *      slot_duration_us converted to DTU; ADR-048 SS"Exchange flow").
+ *   3. T2 = the POLL's RX timestamp; T3 = dw1000_delayed_tx_time(T2,
+ *      ds_twr_response_reply_delay_dtu(slot_map_config, @p resp_slot_idx))
+ *      (ds_twr_response_slot_map.h) -- this anchor's provisioned response
+ *      sub-slot offset from the POLL, built from @p anchor_count plus the
+ *      CONFIG_UWB_DS_TWR_RESPONSE_BASE_REPLY_DELAY_DTU /
+ *      CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU Kconfig values
+ *      (ADR-048 SS"Exchange flow").
  *   4. Builds a RESPONSE (uwb_build_track_response(), echoing round_seq and
  *      embedding T2/T3/@p resp_slot_idx) and schedules it with
  *      dw1000_tx_at() (expect_response = false -- the matching FINAL is a
@@ -224,11 +236,11 @@ typedef struct {
  *                            anchor-link CONFIG's own_anchor_addr).
  * @param resp_slot_idx        This anchor's response sub-slot index within
  *                            the round, 0-based (from CONFIG's slot_idx).
- * @param slot_count            Total response sub-slots this round (from
- *                            CONFIG's slot_count); bounds @p resp_slot_idx.
- * @param slot_duration_us      Per-sub-slot duration in microseconds (from
- *                            CONFIG's slot_duration_us), converted internally
- *                            to DW1000 time units for uwb_slot_tx_time().
+ * @param anchor_count          Total response sub-slots this round / number of
+ *                            provisioned anchor responders (from CONFIG's
+ *                            slot_count); bounds @p resp_slot_idx and is
+ *                            forwarded as
+ *                            ds_twr_response_slot_map_config_t::anchor_count.
  * @param[out] out             Populated on DS_TWR_RESPONDER_ROUND_OK (and,
  *                            with tag_addr/round_seq only, on
  *                            DS_TWR_RESPONDER_NOT_HEARD). May be NULL if the
@@ -239,8 +251,7 @@ typedef struct {
  */
 ds_twr_responder_status_t ds_twr_responder_run_once(uint16_t self_addr,
                                                       uint8_t resp_slot_idx,
-                                                      uint8_t slot_count,
-                                                      uint16_t slot_duration_us,
+                                                      uint8_t anchor_count,
                                                       ds_twr_responder_round_t *out);
 
 /**

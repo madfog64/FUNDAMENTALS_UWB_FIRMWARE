@@ -1,14 +1,15 @@
 /*! ----------------------------------------------------------------------------
  * @file    test_ds_twr_responder.c
  * @brief   ztest suite: DS-TWR tracking responder state machine, anchor side
- *          (UWB-369)
+ *          (UWB-369, RESPONSE reply-delay schedule fixed by UWB-384)
  *
  * Platform: unit_testing (native-hosted, no Zephyr kernel, no real SPI).
  * Compiles the real ds_twr_responder.c + dw1000_ranging.c (UWB-231) +
- * uwb_slot_timing.c (UWB-251) + uwb_track_codec.c (UWB-357/UWB-369) against
- * the extended deca_driver mock (see mock_deca_driver.h) -- an RX *queue*,
- * since a single ds_twr_responder_run_once() attempt can call dw1000_rx() up
- * to twice (TRACK_POLL wait, TRACK_FINAL wait).
+ * ds_twr_response_slot_map.h (UWB-370, header-only) + uwb_track_codec.c
+ * (UWB-357/UWB-369) against the extended deca_driver mock (see
+ * mock_deca_driver.h) -- an RX *queue*, since a single
+ * ds_twr_responder_run_once() attempt can call dw1000_rx() up to twice
+ * (TRACK_POLL wait, TRACK_FINAL wait).
  *
  * Covers:
  *   - Full round happy path: TRACK_POLL -> TRACK_RESPONSE scheduled in this
@@ -16,7 +17,7 @@
  *     TRACK_FINAL -> T1/T5 extracted, this anchor's T4 located, T6 captured,
  *     ds_twr_range_mm() applied -- range matches a hand-calc fixture.
  *   - out == NULL does not crash the happy path.
- *   - resp_slot_idx >= slot_count -> DS_TWR_RESPONDER_INVALID_ARGS, no RX
+ *   - resp_slot_idx >= anchor_count -> DS_TWR_RESPONDER_INVALID_ARGS, no RX
  *     attempted.
  *   - No POLL heard (timeout) -> DS_TWR_RESPONDER_NO_POLL, no RESPONSE built.
  *   - Malformed/wrong-frame-type frame while waiting for POLL ->
@@ -28,6 +29,12 @@
  *     DS_TWR_RESPONDER_FINAL_ROUND_MISMATCH.
  *   - FINAL heard and matches the round, but does not include this anchor's
  *     own RESPONSE entry -> DS_TWR_RESPONDER_NOT_HEARD.
+ *   - UWB-384: scheduled T3 matches
+ *     ds_twr_response_reply_delay_dtu()'s shared formula (nonzero base +
+ *     resp_slot_idx * sub_slot spacing) for a couple of resp_slot_idx values,
+ *     including resp_slot_idx == 0 (T3 must NOT equal T2) -- guards against
+ *     ds_twr_responder.c drifting back to a different (or missing) reply
+ *     delay than the shared ds_twr_response_slot_map.h seam.
  *   - ds_twr_range_mm() as a pure function: UWB-358 golden vectors (ordinary
  *     exchange, 40-bit wrap, larger magnitude), degenerate zero-denominator
  *     (all timestamps equal, and a non-trivial zero-interval case), negative
@@ -44,6 +51,7 @@
 
 #include "deca_device_api.h"
 #include "deca_regs.h"
+#include "ds_twr_response_slot_map.h"
 #include "ds_twr_responder.h"
 #include "dw1000_ranging.h"
 #include "mock_deca_driver.h"
@@ -71,15 +79,24 @@ static uint16_t local_read_le16(const uint8_t *p)
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
-/* Mirrors ds_twr_responder.c's us_to_slot_duration_dtu() (and
- * uwb_join_track.c's identically-named helper) so tests can independently
- * compute the exact T3 the production code will schedule, without
- * hardcoding a value that would silently drift if the ratio ever changed. */
-static uint32_t us_to_slot_duration_dtu(uint16_t slot_duration_us)
+/* Mirrors ds_twr_responder.c's internal slot_map_config construction (the
+ * CONFIG_UWB_DS_TWR_RESPONSE_BASE_REPLY_DELAY_DTU /
+ * CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU compile definitions this
+ * suite's CMakeLists.txt injects) so tests can independently compute the
+ * exact T3 the production code will schedule via the shared
+ * ds_twr_response_reply_delay_dtu() formula (ds_twr_response_slot_map.h,
+ * UWB-370), without hardcoding a value that would silently drift if either
+ * constant ever changed. */
+static uint64_t expected_response_tx_time(uint64_t t2, uint8_t resp_slot_idx,
+                                           uint8_t anchor_count)
 {
-    uint64_t dtu = ((uint64_t)slot_duration_us * 638976ULL) / 10ULL;
+    const ds_twr_response_slot_map_config_t config = {
+        .anchor_count = anchor_count,
+        .base_reply_delay_dtu = CONFIG_UWB_DS_TWR_RESPONSE_BASE_REPLY_DELAY_DTU,
+        .sub_slot_duration_dtu = CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU,
+    };
 
-    return (uint32_t)dtu;
+    return dw1000_delayed_tx_time(t2, ds_twr_response_reply_delay_dtu(&config, resp_slot_idx));
 }
 
 static void push_good_frame(const uint8_t *buf, uint16_t len, uint64_t rx_ts)
@@ -99,20 +116,19 @@ ZTEST(ds_twr_responder, test_full_round_builds_response_and_computes_range)
     const uint16_t tag_addr = 0x0001;
     const uint16_t round_seq = 0x1234;
     const uint8_t resp_slot_idx = 2;
-    const uint8_t slot_count = 4;
-    const uint16_t slot_duration_us = 500;
+    const uint8_t anchor_count = 4;
 
     /* T2: this anchor's POLL RX timestamp -- arbitrary but realistic
      * magnitude (well below the 40-bit range, no wraparound). */
     const uint64_t t2 = 1000000ULL;
 
-    /* T3 is *derived*, not chosen: ds_twr_responder.c computes it as
-     * dw1000_delayed_tx_time(T2, resp_slot_idx * slot_duration_dtu) via
-     * uwb_slot_tx_time() -- calling the identical formula here (already
-     * unit-tested in tests/dw1000_ranging and tests/slot_timing) keeps this
-     * fixture correct even if the Kconfig-independent slot math changes. */
-    const uint32_t slot_duration_dtu = us_to_slot_duration_dtu(slot_duration_us);
-    const uint64_t t3 = dw1000_delayed_tx_time(t2, (uint32_t)resp_slot_idx * slot_duration_dtu);
+    /* T3 is *derived*, not chosen: ds_twr_responder.c computes it via
+     * dw1000_delayed_tx_time(T2, ds_twr_response_reply_delay_dtu(...))
+     * (ds_twr_response_slot_map.h, UWB-370/UWB-384) -- calling the identical
+     * formula here (already unit-tested in tests/dw1000_ranging and
+     * tests/ds_twr_response_slot_map) keeps this fixture correct even if the
+     * Kconfig-independent slot math changes. */
+    const uint64_t t3 = expected_response_tx_time(t2, resp_slot_idx, anchor_count);
 
     /* Construct T1/T4/T5/T6 for a clean hand-calc ToF, same construction
      * twr_responder.c's test uses: mirror the tag's reply delay (T5-T4)
@@ -144,7 +160,7 @@ ZTEST(ds_twr_responder, test_full_round_builds_response_and_computes_range)
 
     ds_twr_responder_round_t out;
     ds_twr_responder_status_t status =
-        ds_twr_responder_run_once(self_addr, resp_slot_idx, slot_count, slot_duration_us, &out);
+        ds_twr_responder_run_once(self_addr, resp_slot_idx, anchor_count, &out);
 
     zassert_equal(status, DS_TWR_RESPONDER_ROUND_OK,
         "expected DS_TWR_RESPONDER_ROUND_OK, got %d", (int)status);
@@ -222,11 +238,9 @@ ZTEST(ds_twr_responder, test_full_round_with_null_out_does_not_crash)
     const uint16_t tag_addr = 0x0001;
     const uint16_t round_seq = 0x0042;
     const uint8_t resp_slot_idx = 0;
-    const uint8_t slot_count = 1;
-    const uint16_t slot_duration_us = 500;
+    const uint8_t anchor_count = 1;
     const uint64_t t2 = 2000000ULL;
-    const uint32_t slot_duration_dtu = us_to_slot_duration_dtu(slot_duration_us);
-    const uint64_t t3 = dw1000_delayed_tx_time(t2, (uint32_t)resp_slot_idx * slot_duration_dtu);
+    const uint64_t t3 = expected_response_tx_time(t2, resp_slot_idx, anchor_count);
 
     uint8_t poll_buf[UWB_TRACK_POLL_FRAME_SIZE];
     uint8_t final_buf[UWB_TRACK_FINAL_FRAME_SIZE(1)];
@@ -243,19 +257,19 @@ ZTEST(ds_twr_responder, test_full_round_with_null_out_does_not_crash)
     push_good_frame(final_buf, sizeof(final_buf), t3 + 400ULL);
 
     ds_twr_responder_status_t status =
-        ds_twr_responder_run_once(self_addr, resp_slot_idx, slot_count, slot_duration_us, NULL);
+        ds_twr_responder_run_once(self_addr, resp_slot_idx, anchor_count, NULL);
 
     zassert_equal(status, DS_TWR_RESPONDER_ROUND_OK,
         "expected DS_TWR_RESPONDER_ROUND_OK with out=NULL, got %d", (int)status);
 }
 
 /* ---------------------------------------------------------------------------
- * Test 3 -- resp_slot_idx >= slot_count: rejected up front
+ * Test 3 -- resp_slot_idx >= anchor_count: rejected up front
  * --------------------------------------------------------------------------- */
 ZTEST(ds_twr_responder, test_invalid_slot_idx_rejected_before_any_rx)
 {
     ds_twr_responder_round_t out;
-    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 4, 4, 500, &out);
+    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 4, 4, &out);
 
     zassert_equal(status, DS_TWR_RESPONDER_INVALID_ARGS,
         "expected DS_TWR_RESPONDER_INVALID_ARGS, got %d", (int)status);
@@ -272,7 +286,7 @@ ZTEST(ds_twr_responder, test_no_poll_returns_no_poll_and_does_not_tx)
     /* No RX events pushed -- dwt_rxenable()'s first call falls through to
      * the mock's default frame-wait-timeout event. */
     ds_twr_responder_round_t out;
-    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 0, 4, 500, &out);
+    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 0, 4, &out);
 
     zassert_equal(status, DS_TWR_RESPONDER_NO_POLL,
         "expected DS_TWR_RESPONDER_NO_POLL, got %d", (int)status);
@@ -302,7 +316,7 @@ ZTEST(ds_twr_responder, test_wrong_frame_type_while_waiting_for_poll_is_foreign_
     poll_buf[UWB_OFF_FRAME_TYPE] = (uint8_t)UWB_FRAME_TYPE_TRACK_RESPONSE;
     push_good_frame(poll_buf, sizeof(poll_buf), 12345ULL);
 
-    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 0, 4, 500, NULL);
+    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 0, 4, NULL);
 
     zassert_equal(status, DS_TWR_RESPONDER_FOREIGN_FRAME,
         "expected DS_TWR_RESPONDER_FOREIGN_FRAME for a malformed POLL, got %d",
@@ -324,7 +338,7 @@ ZTEST(ds_twr_responder, test_response_tx_failure_aborts_without_waiting_for_fina
 
     mock_starttx_state.return_value = DWT_ERROR;
 
-    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 0, 4, 500, NULL);
+    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 0, 4, NULL);
 
     zassert_equal(status, DS_TWR_RESPONDER_TX_ERROR,
         "expected DS_TWR_RESPONDER_TX_ERROR, got %d", (int)status);
@@ -348,7 +362,7 @@ ZTEST(ds_twr_responder, test_no_final_after_response_returns_no_final)
     /* No second event pushed -- the FINAL-wait dw1000_rx() call falls
      * through to the mock's default frame-wait-timeout event. */
 
-    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 0, 4, 500, NULL);
+    ds_twr_responder_status_t status = ds_twr_responder_run_once(0x0002, 0, 4, NULL);
 
     zassert_equal(status, DS_TWR_RESPONDER_NO_FINAL,
         "expected DS_TWR_RESPONDER_NO_FINAL, got %d", (int)status);
@@ -386,7 +400,7 @@ ZTEST(ds_twr_responder, test_final_round_mismatch_is_ignored)
     push_good_frame(final_buf, sizeof(final_buf), 40ULL);
 
     ds_twr_responder_status_t status =
-        ds_twr_responder_run_once(self_addr, 0, 4, 500, NULL);
+        ds_twr_responder_run_once(self_addr, 0, 4, NULL);
 
     zassert_equal(status, DS_TWR_RESPONDER_FINAL_ROUND_MISMATCH,
         "expected DS_TWR_RESPONDER_FINAL_ROUND_MISMATCH, got %d", (int)status);
@@ -418,7 +432,7 @@ ZTEST(ds_twr_responder, test_final_without_self_entry_is_not_heard)
 
     ds_twr_responder_round_t out;
     ds_twr_responder_status_t status =
-        ds_twr_responder_run_once(self_addr, 0, 4, 500, &out);
+        ds_twr_responder_run_once(self_addr, 0, 4, &out);
 
     zassert_equal(status, DS_TWR_RESPONDER_NOT_HEARD,
         "expected DS_TWR_RESPONDER_NOT_HEARD, got %d", (int)status);
@@ -429,7 +443,99 @@ ZTEST(ds_twr_responder, test_final_without_self_entry_is_not_heard)
 }
 
 /* ---------------------------------------------------------------------------
- * Test 10 -- ds_twr_range_mm(): pure function, UWB-358 golden vectors
+ * Test 10 -- UWB-384: scheduled T3 uses the shared
+ * ds_twr_response_reply_delay_dtu() formula (ds_twr_response_slot_map.h,
+ * UWB-370) with a nonzero base reply delay, for a couple of resp_slot_idx
+ * values -- guards against ds_twr_responder.c drifting back to a different
+ * (or entirely missing) reply-delay source, e.g. the TDoA TDMA tag-blink
+ * stride (uwb_slot_timing.h) this module used before UWB-384, which both
+ * omitted a base delay (making resp_slot_idx=0's T3 == T2, a timestamp
+ * already in the past by the time dw1000_tx_at() runs on real hardware) and
+ * used the wrong (~500 us tag-slot, not ~200 us anchor sub-slot) spacing.
+ * --------------------------------------------------------------------------- */
+ZTEST(ds_twr_responder, test_response_reply_delay_incorporates_resp_slot_idx_via_shared_slot_map_formula)
+{
+    const uint16_t self_addr = 0x0002;
+    const uint16_t tag_addr = 0x0001;
+    const uint8_t anchor_count = 6;
+    const uint64_t t2 = 3000000ULL;
+
+    /* --- resp_slot_idx == 0: T3 must still be strictly AFTER T2 (a nonzero
+     * base reply delay), not T3 == T2 (UWB-384's bug #1). --------------- */
+    {
+        const uint8_t resp_slot_idx = 0;
+        const uint16_t round_seq = 0xAAAA;
+        const uint64_t expected_t3 = expected_response_tx_time(t2, resp_slot_idx, anchor_count);
+
+        zassert_true(expected_t3 > t2,
+            "resp_slot_idx=0 must schedule T3 strictly after T2 (nonzero base "
+            "reply delay) -- got T3=%llu, T2=%llu",
+            (unsigned long long)expected_t3, (unsigned long long)t2);
+
+        uint8_t poll_buf[UWB_TRACK_POLL_FRAME_SIZE];
+
+        uwb_build_track_poll(poll_buf, tag_addr, 0x01, round_seq);
+        push_good_frame(poll_buf, sizeof(poll_buf), t2);
+        /* No FINAL pushed -- this test only cares about the scheduled
+         * RESPONSE, so let the FINAL wait time out (DS_TWR_RESPONDER_NO_FINAL
+         * is expected and fine here). */
+
+        ds_twr_responder_status_t status =
+            ds_twr_responder_run_once(self_addr, resp_slot_idx, anchor_count, NULL);
+
+        zassert_equal(status, DS_TWR_RESPONDER_NO_FINAL,
+            "expected DS_TWR_RESPONDER_NO_FINAL (RESPONSE sent, no FINAL "
+            "pushed), got %d", (int)status);
+        zassert_equal(mock_delayedtrxtime_state.starttime, (uint32)(expected_t3 >> 8),
+            "resp_slot_idx=0: dwt_setdelayedtrxtime() must match the shared "
+            "ds_twr_response_reply_delay_dtu() formula's T3 (0x%08X); got "
+            "0x%08X", (unsigned)(expected_t3 >> 8),
+            (unsigned)mock_delayedtrxtime_state.starttime);
+    }
+
+    mock_deca_reset();
+
+    /* --- resp_slot_idx == 3: base + 3 * sub_slot_duration_dtu. ---------- */
+    {
+        const uint8_t resp_slot_idx = 3;
+        const uint16_t round_seq = 0xBBBB;
+        const uint64_t expected_t3 = expected_response_tx_time(t2, resp_slot_idx, anchor_count);
+
+        uint8_t poll_buf[UWB_TRACK_POLL_FRAME_SIZE];
+
+        uwb_build_track_poll(poll_buf, tag_addr, 0x01, round_seq);
+        push_good_frame(poll_buf, sizeof(poll_buf), t2);
+
+        ds_twr_responder_status_t status =
+            ds_twr_responder_run_once(self_addr, resp_slot_idx, anchor_count, NULL);
+
+        zassert_equal(status, DS_TWR_RESPONDER_NO_FINAL,
+            "expected DS_TWR_RESPONDER_NO_FINAL (RESPONSE sent, no FINAL "
+            "pushed), got %d", (int)status);
+        zassert_equal(mock_delayedtrxtime_state.starttime, (uint32)(expected_t3 >> 8),
+            "resp_slot_idx=3: dwt_setdelayedtrxtime() must match the shared "
+            "ds_twr_response_reply_delay_dtu() formula's T3 (0x%08X); got "
+            "0x%08X", (unsigned)(expected_t3 >> 8),
+            (unsigned)mock_delayedtrxtime_state.starttime);
+
+        /* And it must differ from resp_slot_idx=0's delay by exactly
+         * 3 * sub_slot_duration_dtu -- the divergence this test guards
+         * against would most likely collapse this spacing (e.g. back to the
+         * unrelated ~500 us TDMA tag-slot stride) rather than drop it
+         * entirely, so this cross-check is deliberately independent of the
+         * absolute value assertion above. */
+        const uint64_t expected_t3_slot0 = expected_response_tx_time(t2, 0, anchor_count);
+        const uint32_t expected_spacing =
+            (uint32_t)resp_slot_idx * (uint32_t)CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU;
+
+        zassert_equal((uint32_t)(expected_t3 - expected_t3_slot0), expected_spacing,
+            "resp_slot_idx=3 vs. resp_slot_idx=0 T3 spacing must be exactly "
+            "3 * CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU");
+    }
+}
+
+/* ---------------------------------------------------------------------------
+ * Test 11 -- ds_twr_range_mm(): pure function, UWB-358 golden vectors
  *
  * Ported verbatim from FUNDAMENTALS_ANCHOR's tests/test_ds_twr_range.cpp
  * (UWB-358) -- same six-timestamp fixtures, same expected millimetre values.
