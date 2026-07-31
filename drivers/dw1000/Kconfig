@@ -463,6 +463,70 @@ config UWB_DS_TWR_RESPONDER_FINAL_TIMEOUT_US
 	  against the real superframe slot/guard budget (ADR-048 §Consequences).
 
 # ---------------------------------------------------------------------------
+# DS-TWR tracking responder RESPONSE reply-delay schedule — consumed by
+# drivers/dw1000/ds_twr_responder.c (UWB-384, ADR-048 §2/§7) via
+# ds_twr_response_reply_delay_dtu() (ds_twr_response_slot_map.h, UWB-370's
+# shared coordinator/responder seam): T3 = T2 + base_reply_delay_dtu +
+# resp_slot_idx * sub_slot_duration_dtu. Kept as two independent Kconfig
+# knobs here (rather than plumbed through anchor-link CONFIG) because CONFIG
+# does not yet carry a DS-TWR-specific sub-slot layout — see
+# ds_twr_round_schedule.h's "not yet wired" note; this mirrors
+# CONFIG_UWB_DS_TWR_COORDINATOR_PERIOD_DTU's same provisional-Kconfig
+# approach on the coordinator side.
+# ---------------------------------------------------------------------------
+
+config UWB_DS_TWR_RESPONSE_BASE_REPLY_DELAY_DTU
+	int "DS-TWR tracking responder: base reply delay from POLL RX (T2) to resp_slot_idx=0's RESPONSE TX (DW1000 time units, DTU)"
+	default 127795200
+	range 0 2000000000
+	help
+	  ds_twr_response_slot_map_config_t::base_reply_delay_dtu
+	  (ds_twr_response_slot_map.h) -- the reply delay every anchor's
+	  resp_slot_idx=0 RESPONSE uses, and the floor every other
+	  resp_slot_idx builds on top of via
+	  ds_twr_response_reply_delay_dtu(). MUST be nonzero: a zero base
+	  means resp_slot_idx=0's T3 == T2, a timestamp already in the past
+	  by the time dw1000_tx_at() actually runs on real hardware --
+	  dwt_starttx() then reports a missed slot (HPDWARN, surfaced as
+	  DS_TWR_RESPONDER_TX_ERROR) every time. UWB-384 fixed this
+	  regression; do not reintroduce a zero default here.
+
+	  Units: DW1000 time units (DTU). 1 DTU = 1 / (128 x 499.2 MHz)
+	  ~= 15.65 ps. There are exactly 63,897,600 DTU per millisecond.
+
+	  Default 127,795,200 DTU ~= 2 ms: same magnitude and rationale as
+	  CONFIG_UWB_TWR_RESP_REPLY_DELAY_DTU (the Phase-1 calibration
+	  responder's equivalent guard) and
+	  CONFIG_UWB_DS_TWR_COORDINATOR_PERIOD_DTU -- long enough for this
+	  firmware to parse the POLL and program a delayed TX before the
+	  scheduled instant arrives. Not yet empirically tuned on real
+	  hardware.
+
+config UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU
+	int "DS-TWR tracking responder: spacing between consecutive anchors' RESPONSE sub-slots (DW1000 time units, DTU)"
+	default 12779520
+	range 0 2000000000
+	help
+	  ds_twr_response_slot_map_config_t::sub_slot_duration_dtu
+	  (ds_twr_response_slot_map.h) -- must match whatever the DS-TWR
+	  coordinator/scheduler (ds_twr_round_schedule.h,
+	  ds_twr_response_slot_map_config_t::sub_slot_duration_dtu on that
+	  side, UWB-370) uses for the SAME installation, or RESPONSEs will
+	  land outside the coordinator's reserved sub-slot window. Distinct
+	  from CONFIG_UWB_TWR_RESPONDER_* / anchor-link CONFIG's
+	  slot_duration_us, which is the unrelated TDMA tag-blink stride
+	  (ADR-001 §Phase 2, ~500 us) -- reusing that value here was UWB-384's
+	  second bug facet.
+
+	  Units: DW1000 time units (DTU). 1 DTU = 1 / (128 x 499.2 MHz)
+	  ~= 15.65 ps.
+
+	  Default 12,779,520 DTU ~= 200 us: ADR-048 "Consequences"' rough
+	  airtime budget ("~200 us per framed sub-slot incl. guard"), matching
+	  tests/ds_twr_response_slot_map/'s own 9-anchor worked-example
+	  fixture. Not yet empirically tuned on real hardware.
+
+# ---------------------------------------------------------------------------
 # Tag-side cycle reference — consumed by drivers/dw1000/uwb_cycle_ref.c
 # (UWB-243). The tag maintains a cycle-start reference from the stream of
 # parsed SYNC frames (dw1000_sync.c, UWB-242); this is the "how many

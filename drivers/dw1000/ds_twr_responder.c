@@ -6,8 +6,11 @@
  *
  *   ds_twr_responder_run_once()  Composes dw1000_ranging.c's dw1000_rx() /
  *                                  dw1000_tx_at() / dw1000_delayed_tx_time()
- *                                  (UWB-231) and uwb_slot_timing.c's
- *                                  uwb_slot_tx_time() (UWB-251) with
+ *                                  (UWB-231) and
+ *                                  ds_twr_response_slot_map.h's
+ *                                  ds_twr_response_reply_delay_dtu()
+ *                                  (UWB-370's shared coordinator/responder
+ *                                  seam, consumed here since UWB-384) with
  *                                  uwb_track_codec.c's uwb_parse_track_poll()
  *                                  / uwb_build_track_response() /
  *                                  uwb_parse_track_final() (UWB-369).
@@ -28,10 +31,10 @@
 
 #include <zephyr/logging/log.h>
 
+#include "ds_twr_response_slot_map.h"
 #include "ds_twr_responder.h"
 #include "dw1000_ranging.h"
 #include "uwb_frames.h"
-#include "uwb_slot_timing.h"
 #include "uwb_track_codec.h"
 
 LOG_MODULE_REGISTER(ds_twr_responder, LOG_LEVEL_DBG);
@@ -142,34 +145,12 @@ static uint8_t next_seq(void)
     return seq++;
 }
 
-/*
- * Convert a CONFIG-delivered slot_duration_us (contracts/anchor-link's
- * CONFIG payload, microseconds) into DW1000 time units (DTU) for
- * uwb_slot_tx_time(). Same ratio/rationale as uwb_join_track.c's
- * us_to_slot_duration_dtu() (1 DTU = 1 / (128 x 499.2 MHz) s; 1 us =
- * 63897.6 DTU, computed as (us * 638976) / 10 to stay in exact 64-bit
- * integer arithmetic) -- duplicated locally rather than shared, matching
- * this codebase's existing per-file convention for this small conversion
- * (uwb_join_track.c keeps its own copy too).
- */
-static uint32_t us_to_slot_duration_dtu(uint16_t slot_duration_us)
-{
-    uint64_t dtu = ((uint64_t)slot_duration_us * 638976ULL) / 10ULL;
-
-    if (dtu > (uint64_t)UINT32_MAX) {
-        dtu = (uint64_t)UINT32_MAX;
-    }
-
-    return (uint32_t)dtu;
-}
-
 /* ---------------------------------------------------------------------------
  * ds_twr_responder_run_once
  * --------------------------------------------------------------------------- */
 ds_twr_responder_status_t ds_twr_responder_run_once(uint16_t self_addr,
                                                       uint8_t resp_slot_idx,
-                                                      uint8_t slot_count,
-                                                      uint16_t slot_duration_us,
+                                                      uint8_t anchor_count,
                                                       ds_twr_responder_round_t *out)
 {
     uint8_t rx_buf[DS_TWR_RESPONDER_RX_BUF_SIZE];
@@ -197,9 +178,9 @@ ds_twr_responder_status_t ds_twr_responder_run_once(uint16_t self_addr,
         memset(out, 0, sizeof(*out));
     }
 
-    if (resp_slot_idx >= slot_count) {
-        LOG_ERR("ds_twr_responder_run_once(): resp_slot_idx %u >= slot_count %u",
-                (unsigned)resp_slot_idx, (unsigned)slot_count);
+    if (resp_slot_idx >= anchor_count) {
+        LOG_ERR("ds_twr_responder_run_once(): resp_slot_idx %u >= anchor_count %u",
+                (unsigned)resp_slot_idx, (unsigned)anchor_count);
         return DS_TWR_RESPONDER_INVALID_ARGS;
     }
 
@@ -222,21 +203,29 @@ ds_twr_responder_status_t ds_twr_responder_run_once(uint16_t self_addr,
     t2 = rx_ts;
 
     /* ---- 2. Schedule + send TRACK_RESPONSE in this anchor's sub-slot --
-     * T3 = T2 + resp_slot_idx * slot_duration_dtu (uwb_slot_timing.h),
-     * exactly the "T3 = T2 + reply_delay_dtu" rule uwb_frames.h documents,
-     * with the reply delay derived from this anchor's provisioned response
-     * sub-slot rather than a single fixed Kconfig constant (multiple
-     * anchors must not collide in the same round). */
-    uint32_t slot_duration_dtu = us_to_slot_duration_dtu(slot_duration_us);
+     * T3 = T2 + ds_twr_response_reply_delay_dtu(slot_map_config,
+     * resp_slot_idx) (ds_twr_response_slot_map.h, UWB-370's shared
+     * coordinator/responder seam) -- exactly the "T3 = T2 + reply_delay_dtu"
+     * rule uwb_frames.h documents, with a nonzero base_reply_delay_dtu floor
+     * (CONFIG_UWB_DS_TWR_RESPONSE_BASE_REPLY_DELAY_DTU, ~2 ms, same role as
+     * the Phase-1 calibration responder's CONFIG_UWB_TWR_RESP_REPLY_DELAY_DTU)
+     * PLUS this anchor's provisioned response sub-slot offset within it
+     * (CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU, ~200 us,
+     * matching whatever the DS-TWR coordinator/scheduler uses for the same
+     * installation) -- multiple anchors must not collide in the same round,
+     * and resp_slot_idx=0 must not schedule a TX at (or before) "now". Using
+     * uwb_slot_timing.h's TDMA tag-blink stride here (as this module used to)
+     * was UWB-384's bug: it has no base delay at all, and its stride is the
+     * unrelated ~500 us tag-slot cadence, not this installation's ~200 us
+     * anchor response sub-slot spacing. */
+    const ds_twr_response_slot_map_config_t slot_map_config = {
+        .anchor_count = anchor_count,
+        .base_reply_delay_dtu = CONFIG_UWB_DS_TWR_RESPONSE_BASE_REPLY_DELAY_DTU,
+        .sub_slot_duration_dtu = CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU,
+    };
 
-    ret = uwb_slot_tx_time(t2, resp_slot_idx, slot_duration_dtu, slot_count, &t3);
-    if (ret != 0) {
-        LOG_ERR("uwb_slot_tx_time() failed for resp_slot_idx=%u/%u, "
-                "slot_duration_dtu=%u (%d)",
-                (unsigned)resp_slot_idx, (unsigned)slot_count,
-                (unsigned)slot_duration_dtu, ret);
-        return DS_TWR_RESPONDER_TX_ERROR;
-    }
+    t3 = dw1000_delayed_tx_time(t2, ds_twr_response_reply_delay_dtu(&slot_map_config,
+                                                                     resp_slot_idx));
 
     resp_len = uwb_build_track_response(resp_buf, tag_addr, self_addr, next_seq(),
                                          round_seq, t2, t3, resp_slot_idx);

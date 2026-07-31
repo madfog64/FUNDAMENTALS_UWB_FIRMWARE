@@ -18,10 +18,16 @@
  * main loop periodically calls ds_twr_coordinator_transmit()
  * (src/ds_twr_coordinator.{h,c}) to broadcast the schedule beacon.
  *
- * DS-TWR responder exchange (UWB-369): when CONFIG has positioning_mode=ds_twr
- * with an active session, each main-loop iteration also runs one
- * ds_twr_responder_run_once() (drivers/dw1000/ds_twr_responder.c) using this
- * anchor's own_anchor_addr/slot_idx/slot_count from the last-applied CONFIG; a
+ * DS-TWR responder exchange (UWB-369, RESPONSE reply-delay schedule fixed by
+ * UWB-384): when CONFIG has positioning_mode=ds_twr with an active session,
+ * each main-loop iteration also runs one ds_twr_responder_run_once()
+ * (drivers/dw1000/ds_twr_responder.c) using this anchor's
+ * own_anchor_addr/slot_idx/slot_count from the last-applied CONFIG (slot_idx
+ * as resp_slot_idx, slot_count as anchor_count -- the RESPONSE's actual
+ * scheduled reply delay is derived internally from
+ * CONFIG_UWB_DS_TWR_RESPONSE_BASE_REPLY_DELAY_DTU/
+ * CONFIG_UWB_DS_TWR_RESPONSE_SUB_SLOT_DURATION_DTU via
+ * ds_twr_response_slot_map.h, not from CONFIG's slot_duration_us); a
  * completed round with a range is encoded as an anchor-link REPORT_DS_TWR and
  * sent to the Pi (quality_present=false for now).
  *
@@ -235,9 +241,8 @@ static void send_heartbeat(void)
 static void run_ds_twr_round(void)
 {
     ds_twr_responder_round_t round;
-    ds_twr_responder_status_t status =
-        ds_twr_responder_run_once(s_config.own_anchor_addr, s_config.slot_idx,
-                                   s_config.slot_count, s_config.slot_duration_us, &round);
+    ds_twr_responder_status_t status = ds_twr_responder_run_once(
+        s_config.own_anchor_addr, s_config.slot_idx, s_config.slot_count, &round);
 
     if (status != DS_TWR_RESPONDER_ROUND_OK) {
         /* DS_TWR_RESPONDER_NO_POLL is the common idle case (no tag currently
