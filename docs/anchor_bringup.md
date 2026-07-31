@@ -9,12 +9,22 @@ as `docs/ota.md` for the tag.
 
 **Scope note (UWB-368):** this covers the anchor skeleton — DW1000 bring-up, the
 anchor-link byte-stream link, CONFIG decode, and the STATUS/heartbeat round trip.
-It does **not** cover a real DS-TWR responder exchange (UWB-369), the coordinator/
-scheduler (UWB-370), or TDoA passive-RX timestamping — none of that is wired into
-`anchor_firmware/` yet. No physical DWM1001-DEV board was available to exercise
-any of the steps below as part of implementing this ticket — **everything past
-"Build" is build-verified only** (`west build` succeeded; `west twister` passed);
-treat every hardware step as **unverified until run on a real board**.
+It does **not** cover the coordinator/scheduler (UWB-370) or TDoA passive-RX
+timestamping — neither is wired into `anchor_firmware/` yet. No physical DWM1001-DEV
+board was available to exercise any of the steps below as part of implementing this
+ticket — **everything past "Build" is build-verified only** (`west build` succeeded;
+`west twister` passed); treat every hardware step as **unverified until run on a
+real board**.
+
+**Update (UWB-369):** the DS-TWR *tracking responder* exchange (`drivers/dw1000/
+ds_twr_responder.c`) is now wired into `anchor_firmware/src/main.c`'s main loop --
+when the last-applied CONFIG selects `positioning_mode = ds_twr` with an active
+session, each loop iteration runs one `ds_twr_responder_run_once()` attempt and, on
+a completed round, sends a real `REPORT_DS_TWR` up to the Pi. Still no physical
+board / no real DS-TWR initiator (tag) to exchange with -- this remains
+build/ztest-verified only (`tests/ds_twr_responder/`, `tests/track_codec/`); see
+`drivers/dw1000/ds_twr_responder.h`'s "On-hardware bring-up" section for the
+two-board checklist to run once hardware is available.
 
 ---
 
@@ -168,15 +178,19 @@ Expected behaviour:
   `ANCHOR_LINK_HEALTH_FLAG_DW1000_OK` set (if DW1000 bring-up succeeded); after a
   valid CONFIG with an all-zero `session_id`, `ANTENNA_DELAY_SET` also sets, but
   `SESSION_ACTIVE` stays clear; a CONFIG with a non-zero `session_id` also sets
-  `SESSION_ACTIVE`. `POSITIONING_ACTIVE` never sets in this ticket's build — no
-  ranging exchange runs yet (UWB-369/370).
+  `SESSION_ACTIVE`. `POSITIONING_ACTIVE` sets only once a CONFIG with
+  `positioning_mode = ds_twr` and an active `session_id` has been applied
+  (UWB-369) — TDoA passive-RX still never sets it (UWB-370).
 
 ## 6. What this does NOT prove
 
-- No real DS-TWR exchange or TDoA timestamping — `REPORT_DS_TWR`/`REPORT_TDOA`
-  encoders exist (`anchor_link_codec_encode_report_ds_twr()`/`_tdoa()`) and are
-  byte-exact tested (`tests/anchor_link_codec/`), but nothing in `anchor_firmware/
-  src/main.c`'s loop calls them yet.
+- No real DS-TWR exchange against another board, and no TDoA timestamping at all.
+  `REPORT_DS_TWR` (UWB-369) is now built from a real `ds_twr_responder_run_once()`
+  result and sent from `anchor_firmware/src/main.c`'s loop, but only ever exercised
+  against the mocked deca_driver (`tests/ds_twr_responder/`) — no physical board, no
+  real DS-TWR initiator (tag) to range against. `REPORT_TDOA`'s encoder
+  (`anchor_link_codec_encode_report_tdoa()`) exists and is byte-exact tested
+  (`tests/anchor_link_codec/`) but nothing in the main loop calls it yet (UWB-370).
 - No provisioning-time nRF flashing procedure (ADR-049 §5, deferred) — this note
   only covers a manual `west flash` bench cycle.
 - No sustained-load USB reliability check ("USB proves unreliable under sustained

@@ -285,10 +285,18 @@ int anchor_link_codec_encode_report_ds_twr(uint8_t *out, size_t out_cap,
             }
         }
 
+        /* contracts/anchor-link/validate.py's encode_report_ds_twr() always
+         * writes 0.0 for fp_index_db/rx_power_db when quality is not present
+         * (its RangeEntry.fp_index_db/.rx_power_db are None), REGARDLESS of
+         * whatever the caller happened to leave in those fields -- byte-exact
+         * conformance with that canonical reference requires the same here.
+         * Not conditioning this on e->quality_present was a UWB-368 stub-only
+         * gap (the stub was never called with meaningful float garbage);
+         * fixed as part of UWB-369 wiring a real encoder caller. */
         put_u16le(&entry[0], e->anchor_addr);
         put_u32le(&entry[2], e->range_mm);
-        put_f32le(&entry[6], e->fp_index_db);
-        put_f32le(&entry[10], e->rx_power_db);
+        put_f32le(&entry[6], e->quality_present ? e->fp_index_db : 0.0f);
+        put_f32le(&entry[10], e->quality_present ? e->rx_power_db : 0.0f);
         entry[14] = quality_flags;
         entry[15] = e->valid ? 1U : 0U;
     }
