@@ -573,12 +573,26 @@ MQTT gateway (`FUNDAMENTALS_ANCHOR`), talking to this firmware over a framed
 protocol on the DWM1001-DEV's USB cable (`contracts/anchor-link`, pinned at
 `CONTRACTS_VERSION`).
 
-**UWB-368 scope (this ticket):** the anchor application skeleton + the Pi<->nRF
-link bring-up only — DW1000 init/config, the anchor-link frame codec (CONFIG
-decode; STATUS/heartbeat and stub REPORT_DS_TWR/REPORT_TDOA encode), and a
-periodic heartbeat. **No ranging exchange runs yet** — the DS-TWR responder
-(UWB-369), coordinator/scheduler (UWB-370), and TDoA passive-RX path are later
-subissues.
+**UWB-368 scope:** the anchor application skeleton + the Pi<->nRF link bring-up —
+DW1000 init/config, the anchor-link frame codec (CONFIG decode; STATUS/heartbeat
+encode), and a periodic heartbeat.
+
+**UWB-369 scope (this ticket, added on top):** the DS-TWR **tracking** responder
+exchange — `drivers/dw1000/ds_twr_responder.c` runs RX TRACK_POLL -> schedule
+TRACK_RESPONSE in this anchor's provisioned response sub-slot -> RX TRACK_FINAL ->
+locate this anchor's own timestamp entry -> compute range (`ds_twr_range_mm()`,
+ported from `FUNDAMENTALS_ANCHOR`'s UWB-358). `anchor_firmware/src/main.c` dispatches
+one attempt per main-loop iteration whenever the last-applied CONFIG selects
+`positioning_mode = ds_twr` with an active session, and sends a real
+`REPORT_DS_TWR` up to the Pi on a completed round (`range_count` always 1 — this
+anchor's own range only). Antenna delay needs no separate correction step here — it
+is already baked into every RX/TX timestamp by the DW1000 hardware once
+`dw1000_set_antenna_delay()` has been applied from CONFIG (UWB-368). Range
+**quality** (`fp_index_db`/`rx_power_db`/`nlos_suspect`) is not computed yet —
+`REPORT_DS_TWR` is always sent with `quality_present = false`.
+
+**Still not wired:** the coordinator/scheduler (UWB-370, in progress in parallel)
+and the TDoA passive-RX path are later subissues.
 
 ### Build
 
@@ -716,11 +730,13 @@ Upcoming additions (later subissues):
 - `.github/workflows/` — CI build + twister (UWB-91 or dedicated ticket)
 - Anchor role/target skeleton + Pi<->nRF anchor-link bring-up (ADR-0049,
   UWB-368) — **done**, see "Anchor role/target (UWB-368, ADR-0049)" above and
-  `docs/anchor_bringup.md`. DS-TWR responder exchange (UWB-369), coordinator/
-  scheduler (UWB-370), TDoA passive-RX timestamping, and the Pi-side reader
-  (UWB-371, `FUNDAMENTALS_ANCHOR` repo, built in parallel) are separate,
-  not-yet-implemented follow-ons — `anchor_firmware/` sends a heartbeat and
-  applies `CONFIG`, but runs no ranging exchange yet.
+  `docs/anchor_bringup.md`.
+- DS-TWR tracking responder exchange, anchor side (ADR-0048/ADR-0049, UWB-369)
+  — **done**, see "Anchor role/target" above (UWB-369 scope),
+  `drivers/dw1000/ds_twr_responder.{c,h}`, and `docs/anchor_bringup.md`'s
+  UWB-369 update. Coordinator/scheduler (UWB-370), TDoA passive-RX
+  timestamping, and the Pi-side reader (UWB-371, `FUNDAMENTALS_ANCHOR` repo,
+  built in parallel) are separate, not-yet-implemented follow-ons.
 
 ---
 

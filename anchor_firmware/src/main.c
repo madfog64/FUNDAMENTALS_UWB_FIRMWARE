@@ -1,10 +1,9 @@
 /*! ----------------------------------------------------------------------------
  * @file    main.c
  * @brief   Anchor application: role skeleton + Pi<->nRF anchor-link bring-up
- *          (UWB-368, ADR-049).
+ *          (UWB-368) + DS-TWR tracking responder dispatch (UWB-369, ADR-049).
  *
- * Scope (UWB-368 only -- see docs/anchor_bringup.md and the repo README for
- * the full picture):
+ * Scope (UWB-368):
  *   1. dw1000_port_init() + dw1000_configure() -- bring the DW1000 up, reusing
  *      the shared drivers/dw1000/ layer unchanged from the tag app.
  *   2. anchor_link_uart_init() -- open the anchor-link byte-stream transport
@@ -14,15 +13,23 @@
  *      antenna_delay_dtu to the DW1000 (dw1000_set_antenna_delay());
  *      periodically encode + send a STATUS/heartbeat frame.
  *
+ * Scope (UWB-369, added on top): when CONFIG has been applied with
+ * positioning_mode = ds_twr and an active session, each main-loop iteration
+ * also runs one ds_twr_responder_run_once() attempt (drivers/dw1000/
+ * ds_twr_responder.c) using this anchor's own_anchor_addr/slot_idx/
+ * slot_count/slot_duration_us from the last-applied CONFIG. A completed round
+ * with a range is encoded as an anchor-link REPORT_DS_TWR
+ * (ANCHOR_LINK_MSG_REPORT_DS_TWR) and sent up to the Pi. This is a minimal
+ * dispatch hook only -- round cadence / scheduling is the coordinator's job
+ * (UWB-370, built in parallel in this same app).
+ *
  * Explicitly NOT done here (later subissues, ADR-049):
- *   - DS-TWR responder exchange (UWB-369) -- twr_responder.c is not even
- *     compiled into this target yet (see CMakeLists.txt's header comment).
- *   - DS-TWR coordinator/scheduler (UWB-370).
- *   - TDoA passive-RX timestamping path.
- *   - Any REPORT_DS_TWR/REPORT_TDOA frame is ever actually transmitted --
- *     anchor_link_codec_encode_report_ds_twr()/_tdoa() exist and are
- *     byte-exact tested (tests/anchor_link_codec/) but are not called from
- *     this loop; wiring them to a real ranging result is UWB-369/370.
+ *   - DS-TWR coordinator/scheduler (UWB-370) -- no schedule beacon is sent or
+ *     awaited; this anchor just listens for whatever TRACK_POLL arrives.
+ *   - TDoA passive-RX timestamping path / REPORT_TDOA is never sent.
+ *   - Range quality (fp_index_db/rx_power_db/nlos_suspect) -- REPORT_DS_TWR
+ *     is always sent with quality_present = false (see
+ *     ds_twr_responder.h's "Out of scope" section).
  *
  * Build:   west build -b nrf52dk_nrf52832 anchor_firmware
  * Flash:   west flash
@@ -44,6 +51,7 @@
 #include "anchor_link_codec.h"
 #include "anchor_link_uart.h"
 #include "deca_port.h"
+#include "ds_twr_responder.h"
 #include "dw1000_config.h"
 
 LOG_MODULE_REGISTER(anchor_main, LOG_LEVEL_INF);
@@ -108,6 +116,15 @@ static void handle_incoming_frames(void)
     }
 }
 
+/* True iff the last-applied CONFIG selects an active ds_twr session this
+ * anchor should be responding in -- shared by current_health_flags()'s
+ * POSITIONING_ACTIVE bit and the main loop's dispatch hook below. */
+static bool ds_twr_session_active(void)
+{
+    return s_config_applied && session_id_is_active(s_config.session_id) &&
+           s_config.positioning_mode == ANCHOR_LINK_POSITIONING_MODE_DS_TWR;
+}
+
 static uint8_t current_health_flags(void)
 {
     uint8_t flags = 0;
@@ -121,8 +138,11 @@ static uint8_t current_health_flags(void)
     if (s_config_applied) {
         flags |= ANCHOR_LINK_HEALTH_FLAG_ANTENNA_DELAY_SET;
     }
-    /* POSITIONING_ACTIVE stays clear -- no ranging exchange runs yet
-     * (UWB-369/370), regardless of CONFIG state. */
+    if (s_dw1000_ok && ds_twr_session_active()) {
+        /* TDoA passive-RX is still UWB-370 scope -- POSITIONING_ACTIVE only
+         * reflects the ds_twr responder dispatch this ticket adds. */
+        flags |= ANCHOR_LINK_HEALTH_FLAG_POSITIONING_ACTIVE;
+    }
     return flags;
 }
 
@@ -160,6 +180,66 @@ static void send_heartbeat(void)
     }
 }
 
+/*
+ * UWB-369 dispatch hook: one ds_twr_responder_run_once() attempt per main
+ * loop iteration, gated on an active ds_twr CONFIG session. On a completed
+ * round, forwards the range as a REPORT_DS_TWR (ANCHOR_LINK_MSG_REPORT_DS_TWR)
+ * up to the Pi -- range_count is always 1 (this anchor's own range only, per
+ * contracts/anchor-link's REPORT_DS_TWR doc: "a single anchor's own DS-TWR
+ * computation for one ranging round always yields exactly one AnchorRange").
+ * quality_present is always false here -- fp_index_db/rx_power_db are not
+ * computed by ds_twr_responder.c yet (see its header's "Out of scope"
+ * section).
+ */
+static void run_ds_twr_round(void)
+{
+    ds_twr_responder_round_t round;
+    ds_twr_responder_status_t status =
+        ds_twr_responder_run_once(s_config.own_anchor_addr, s_config.slot_idx,
+                                   s_config.slot_count, s_config.slot_duration_us, &round);
+
+    if (status != DS_TWR_RESPONDER_ROUND_OK) {
+        /* DS_TWR_RESPONDER_NO_POLL is the common idle case (no tag currently
+         * ranging); every other non-OK status is already logged inside
+         * ds_twr_responder.c. Nothing to report to the Pi this attempt. */
+        return;
+    }
+
+    anchor_link_range_entry_val_t entry = {
+        .anchor_addr = s_config.own_anchor_addr,
+        .range_mm = round.range_mm,
+        .quality_present = false,
+        .nlos_present = false,
+        .valid = round.range_valid,
+    };
+    uint8_t payload[ANCHOR_LINK_REPORT_DS_TWR_PAYLOAD_SIZE(1)];
+    size_t payload_len;
+    int ret = anchor_link_codec_encode_report_ds_twr(payload, sizeof(payload), round.tag_addr,
+                                                       (uint8_t)(round.round_seq & 0xFFU), &entry,
+                                                       1, &payload_len);
+
+    if (ret != 0) {
+        LOG_ERR("encode_report_ds_twr failed: %d", ret);
+        return;
+    }
+
+    uint8_t frame[ANCHOR_LINK_HDR_SIZE + ANCHOR_LINK_REPORT_DS_TWR_PAYLOAD_SIZE(1) +
+                  ANCHOR_LINK_CRC_SIZE];
+    size_t frame_len;
+
+    ret = anchor_link_codec_encode_frame(frame, sizeof(frame), ANCHOR_LINK_MSG_REPORT_DS_TWR,
+                                          payload, (uint16_t)payload_len, &frame_len);
+    if (ret != 0) {
+        LOG_ERR("encode_frame(REPORT_DS_TWR) failed: %d", ret);
+        return;
+    }
+
+    ret = anchor_link_uart_send_frame(frame, frame_len);
+    if (ret != 0) {
+        LOG_ERR("anchor_link_uart_send_frame(REPORT_DS_TWR) failed: %d", ret);
+    }
+}
+
 int main(void)
 {
     LOG_INF("UWB Anchor Firmware starting -- board: %s, version: %s, built: %s %s",
@@ -190,6 +270,10 @@ int main(void)
 
     while (1) {
         handle_incoming_frames();
+
+        if (s_dw1000_ok && ds_twr_session_active()) {
+            run_ds_twr_round();
+        }
 
         int64_t now_ms = k_uptime_get();
 

@@ -11,21 +11,30 @@ cmake_minimum_required(VERSION 3.20.0)
 # drivers/dw1000/" (UWB-368 scope) means in practice: the exact same .c
 # files, compiled from their one shared location, not a second copy.
 #
-# What this pulls in from drivers/dw1000/ (per UWB-368/ADR-049 scope):
+# What this pulls in from drivers/dw1000/ (per UWB-368/369/ADR-049 scope):
 #   deca_driver/            vendored Decawave register/device API
 #   port/deca_port.c         Zephyr SPI + GPIO port (strong defs)
 #   dw1000_config.c          PHY bring-up + antenna-delay set/get (CONFIG applies this)
-#   dw1000_ranging.c         RX-with-timestamp + scheduled TX primitives
-#                            (not called yet -- UWB-369/370 wire the
-#                            responder/passive-RX exchanges on top of this)
+#   dw1000_ranging.c         RX-with-timestamp + scheduled TX primitives,
+#                            reused by ds_twr_responder.c (UWB-369)
 #   uwb_twr_codec.c          uwb_ts_write40()/uwb_ts_read40() -- reused by
-#                            anchor_link_codec.c for REPORT_TDOA's rx_ts field
-#   uwb_slot_timing.c        TDMA slot-timing computation (not called yet --
-#                            interprets CONFIG's slot_idx/slot_count/
-#                            slot_duration_us/guard_time_us once ranging lands)
-# twr_responder.c / twr_initiator.c / uwb_sync.c / uwb_join*.c / uwb_track*.c
-# / uwb_tracking.c / uwb_standby.c are tag-role or DS-TWR-exchange modules,
-# deliberately NOT compiled here -- out of this ticket's scope (UWB-369/370).
+#                            anchor_link_codec.c (REPORT_TDOA's rx_ts field)
+#                            and uwb_track_codec.c (DS-TWR tracking timestamps)
+#   uwb_slot_timing.c        TDMA slot-timing computation; uwb_slot_tx_time()
+#                            schedules ds_twr_responder.c's RESPONSE in this
+#                            anchor's CONFIG-provisioned sub-slot (UWB-369)
+#   uwb_track_codec.c        DS-TWR tracking frame build/parse codec, both tag
+#                            and anchor sides (UWB-357/UWB-369) -- only the
+#                            anchor-side functions (uwb_parse_track_poll() /
+#                            uwb_build_track_response() /
+#                            uwb_parse_track_final()) are actually called here
+#   ds_twr_responder.c       DS-TWR tracking responder state machine, anchor
+#                            side (UWB-369) -- RX POLL -> schedule RESPONSE in
+#                            this anchor's sub-slot -> RX FINAL -> compute range
+# twr_responder.c / twr_initiator.c / uwb_sync.c / uwb_join*.c / uwb_tracking.c
+# / uwb_standby.c are tag-role or calibration-exchange modules, deliberately
+# NOT compiled here -- out of this ticket's scope. Coordinator/scheduler
+# (round cadence, schedule beacon) is UWB-370, built in parallel.
 
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(anchor_firmware VERSION 0.1.0)
@@ -51,6 +60,8 @@ target_sources(app PRIVATE
     ${DW1000_DIR}/dw1000_ranging.c
     ${DW1000_DIR}/uwb_twr_codec.c
     ${DW1000_DIR}/uwb_slot_timing.c
+    ${DW1000_DIR}/uwb_track_codec.c
+    ${DW1000_DIR}/ds_twr_responder.c
 )
 
 target_include_directories(app PRIVATE

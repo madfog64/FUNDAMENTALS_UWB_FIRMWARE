@@ -414,6 +414,55 @@ config UWB_TWR_RESPONDER_DEBUG_RANGE
 	  arithmetic and log traffic on every exchange.
 
 # ---------------------------------------------------------------------------
+# DS-TWR tracking responder mode state machine — consumed by
+# drivers/dw1000/ds_twr_responder.c (UWB-369), the anchor side of the
+# TRACK_POLL/RESPONSE/FINAL exchange (contracts/uwb v0.7, ADR-048 §2/§3).
+# Distinct from the CONFIG_UWB_TWR_RESPONDER_* options above, which gate the
+# unrelated Phase-1 calibration exchange (twr_responder.c).
+# ---------------------------------------------------------------------------
+
+config UWB_DS_TWR_RESPONDER_POLL_TIMEOUT_US
+	int "DS-TWR tracking responder: RX timeout waiting for a TRACK_POLL (microseconds)"
+	default 50000
+	range 0 4000000
+	help
+	  Hardware RX timeout (forwarded to dw1000_rx(), UWB-231) while the
+	  responder is idle, waiting for the next tag's TRACK_POLL to arrive.
+
+	  Units: microseconds. 0 disables the hardware timeout (dw1000_rx()
+	  stays armed indefinitely) — not recommended, since
+	  ds_twr_responder_run_once() would then block forever instead of
+	  returning DS_TWR_RESPONDER_NO_POLL.
+
+	  Default 50,000 us (50 ms): shorter than CONFIG_UWB_TWR_RESPONDER_
+	  POLL_TIMEOUT_US's 100 ms default because anchor_firmware's main loop
+	  (UWB-368) also has to service anchor-link CONFIG frames and the
+	  STATUS heartbeat between attempts — a shorter idle-POLL wait keeps
+	  that loop responsive. Tune empirically once the coordinator/
+	  scheduler (UWB-370) sets the real round cadence.
+
+config UWB_DS_TWR_RESPONDER_FINAL_TIMEOUT_US
+	int "DS-TWR tracking responder: RX timeout waiting for the matching TRACK_FINAL (microseconds)"
+	default 10000
+	range 0 4000000
+	help
+	  Hardware RX timeout (forwarded to dw1000_rx(), UWB-231) while the
+	  responder waits for the tag's TRACK_FINAL after its TRACK_RESPONSE
+	  has been sent.
+
+	  Units: microseconds. 0 disables the hardware timeout — not
+	  recommended; a missing FINAL would then hang
+	  ds_twr_responder_run_once() instead of returning
+	  DS_TWR_RESPONDER_NO_FINAL.
+
+	  Default 10,000 us (10 ms): the FINAL is expected shortly after every
+	  anchor's response sub-slot has had a chance to run (a handful of
+	  slot_duration_us intervals, ADR-048 §"Exchange flow"), same order of
+	  magnitude as CONFIG_UWB_TWR_RESPONDER_FINAL_TIMEOUT_US's default.
+	  This is a starting point, not a calibrated value — tune empirically
+	  against the real superframe slot/guard budget (ADR-048 §Consequences).
+
+# ---------------------------------------------------------------------------
 # Tag-side cycle reference — consumed by drivers/dw1000/uwb_cycle_ref.c
 # (UWB-243). The tag maintains a cycle-start reference from the stream of
 # parsed SYNC frames (dw1000_sync.c, UWB-242); this is the "how many

@@ -73,7 +73,12 @@ int anchor_link_uart_init(const struct device *uart_dev);
  * @return  1   A frame was popped and decoded successfully.
  * @return  0   No complete frame is buffered yet (wait and call again).
  * @return  -EINVAL   @p payload_buf or @p hdr_out is NULL.
- * @return  -ENOSPC   @p payload_cap is too small for the decoded frame's payload.
+ * @return  -ENOSPC   @p payload_cap is too small for the decoded frame's
+ *                    payload. The frame is still CONSUMED from the internal
+ *                    receive buffer before returning (it is a valid, fully
+ *                    decoded frame -- just undeliverable to this caller) --
+ *                    the next call proceeds to whatever follows on the
+ *                    stream rather than re-rejecting the same frame forever.
  */
 int anchor_link_uart_recv_frame(uint8_t *payload_buf, size_t payload_cap,
                                  anchor_link_decoded_frame_t *hdr_out);
