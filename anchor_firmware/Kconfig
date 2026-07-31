@@ -78,3 +78,63 @@ config UWB_DS_TWR_COORDINATOR_BEACON_INTERVAL_MS
 	  Default 50 ms (~20 Hz): a placeholder empirical bring-up cadence --
 	  tune empirically only for pre-CONFIG-schedule bring-up rigs; a real
 	  installation's cadence comes from CONFIG, not this value.
+
+# ---------------------------------------------------------------------------
+# Phase-1 anchor calibration ranging role -- consumed by src/main.c and
+# src/ds_twr_calibration.c (UWB-381, ADR-001 Phase-1, ADR-0042,
+# contracts/anchor-link v0.3 CONFIG.phase). Forwarded to
+# twr_initiator_config_t on this anchor's round-robin initiator turn --
+# mirrors samples/tag_join_track/Kconfig's CONFIG_TAG_JOIN_TRACK_SAMPLE_TWR_*
+# options, same injected-seam design (twr_initiator.h's "Injected seam"
+# section: this module takes ALL of its timing/count knobs via the
+# caller-supplied config struct, not Kconfig, at the twr_initiator.c layer --
+# these options are simply where anchor_firmware sources that struct from).
+# ---------------------------------------------------------------------------
+
+config UWB_DS_TWR_CALIBRATION_POLL_TX_MARGIN_DTU
+	int "Calibration: margin added to 'now' when scheduling this anchor's TRACK_POLL delayed TX (DTU)"
+	default 127795200
+	range 0 2000000000
+	help
+	  Forwarded to twr_initiator_config_t::poll_tx_margin_dtu on this
+	  anchor's round-robin initiator turn (ds_twr_calibration.h). See
+	  twr_initiator.h's "Injected seam" section.
+
+	  Units: DW1000 time units (DTU). 1 DTU = 1 / (128 x 499.2 MHz)
+	  ~= 15.65 ps. Default 127,795,200 DTU ~= 2 ms, the same order of
+	  magnitude as CONFIG_UWB_DS_TWR_COORDINATOR_PERIOD_DTU and
+	  CONFIG_TAG_JOIN_TRACK_SAMPLE_TWR_POLL_TX_MARGIN_DTU.
+
+config UWB_DS_TWR_CALIBRATION_FINAL_DELAY_DTU
+	int "Calibration: delay from this anchor's TRACK_POLL T1 to its TRACK_FINAL scheduled T5 (DTU)"
+	default 200000
+	range 0 2000000000
+	help
+	  Forwarded to twr_initiator_config_t::final_delay_dtu -- must be long
+	  enough to cover every peer anchor's / reference tag's TRACK_RESPONSE
+	  sub-slot plus guard time, same rationale as
+	  CONFIG_TAG_JOIN_TRACK_SAMPLE_TWR_FINAL_DELAY_DTU (whose default this
+	  matches as a conservative bring-up starting point) -- a
+	  per-installation empirical constant, not derived here.
+
+config UWB_DS_TWR_CALIBRATION_RESPONSE_TIMEOUT_US
+	int "Calibration: RX timeout for each TRACK_RESPONSE sub-slot attempt while this anchor initiates (microseconds)"
+	default 1000
+	range 0 4000000
+	help
+	  Forwarded to twr_initiator_config_t::response_timeout_us.
+
+config UWB_DS_TWR_CALIBRATION_EXPECTED_ANCHOR_COUNT
+	int "Calibration: number of peer/reference-tag response sub-slots per round this anchor initiates"
+	default 8
+	range 0 14
+	help
+	  Forwarded to twr_initiator_config_t::expected_anchor_count (capped
+	  internally at UWB_TRACK_FINAL_MAX_RESPONSES = 14, uwb_frames.h). NOT
+	  a hard minimum -- a sub-slot that times out is simply skipped (see
+	  twr_initiator.h). contracts/anchor-link's CONFIG does not carry a
+	  constellation-composition field this bump can source instead --
+	  real per-installation peer-count provisioning is a separate
+	  concern (anchor repo); this hand-configures a placeholder for
+	  bring-up, same convention as
+	  CONFIG_TAG_JOIN_TRACK_SAMPLE_TWR_EXPECTED_ANCHOR_COUNT.

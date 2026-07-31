@@ -40,9 +40,14 @@ cmake_minimum_required(VERSION 3.20.0)
 # above ds_twr_round_schedule_t from anchor-link CONFIG's v0.4 schedule
 # fields (UWB-385/UWB-386) -- the single source both the coordinator cadence
 # and the responder dispatch in src/main.c read from.
-# twr_responder.c / twr_initiator.c / uwb_sync.c / uwb_join*.c / uwb_tracking.c
-# / uwb_standby.c are tag-role or calibration modules, deliberately NOT compiled
-# here. The mode-switch hub is UWB-373 (on the Pi).
+#   twr_initiator.c          DS-TWR tracking initiator (UWB-357) -- REUSED
+#                            verbatim (not tag-specific: takes a generic
+#                            short address) for this anchor's Phase-1
+#                            calibration ranging role (UWB-381) round-robin
+#                            initiator turn, via src/ds_twr_calibration.c.
+# twr_responder.c / uwb_sync.c / uwb_join*.c / uwb_tracking.c / uwb_standby.c
+# remain tag-role-only modules, NOT compiled here. The mode-switch hub is
+# UWB-373 (on the Pi).
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(anchor_firmware VERSION 0.1.0)
 
@@ -62,6 +67,7 @@ target_sources(app PRIVATE
     src/anchor_link_uart.c
     src/ds_twr_coordinator.c
     src/ds_twr_config_schedule.c
+    src/ds_twr_calibration.c
     ${DW1000_DIR}/deca_driver/deca_device.c
     ${DW1000_DIR}/deca_driver/deca_params_init.c
     ${DW1000_DIR}/port/deca_port.c   # strong SPI/GPIO port defs (no stub needed)
@@ -72,6 +78,7 @@ target_sources(app PRIVATE
     ${DW1000_DIR}/ds_twr_round_schedule.c
     ${DW1000_DIR}/uwb_track_codec.c
     ${DW1000_DIR}/ds_twr_responder.c
+    ${DW1000_DIR}/twr_initiator.c
 )
 
 target_include_directories(app PRIVATE

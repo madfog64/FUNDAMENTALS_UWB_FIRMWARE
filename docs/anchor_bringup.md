@@ -26,6 +26,21 @@ build/ztest-verified only (`tests/ds_twr_responder/`, `tests/track_codec/`); see
 `drivers/dw1000/ds_twr_responder.h`'s "On-hardware bring-up" section for the
 two-board checklist to run once hardware is available.
 
+**Update (UWB-381):** the Phase-1 anchor calibration ranging role
+(`anchor_firmware/src/ds_twr_calibration.c`, ADR-001 Phase-1, ADR-0042,
+contracts/anchor-link v0.3 `CONFIG.phase`) is now wired into the main loop
+alongside UWB-369's tracking dispatch (mutually exclusive -- a phase is either
+tracking or calibration). When the last-applied CONFIG selects
+`phase = ANCHOR_LINK_PHASE_CALIBRATION`, each loop iteration either initiates an
+anchor<->anchor DS-TWR exchange in this anchor's round-robin turn or responds to
+a peer-anchor/reference-tag POLL, computing a range either way and reporting it
+on the unchanged `REPORT_DS_TWR`. Antenna delay is suppressed (both DW1000
+registers programmed with 0) while calibration is active. Still no physical
+board / no multi-anchor constellation to exchange with -- this remains
+build/ztest-verified only (`tests/ds_twr_calibration/`); see
+`anchor_firmware/src/ds_twr_calibration.h`'s "On-hardware bring-up" section for
+the multi-board checklist to run once hardware is available.
+
 ---
 
 ## 0. Hardware/architecture note — why UART0, not a native USB device stack
